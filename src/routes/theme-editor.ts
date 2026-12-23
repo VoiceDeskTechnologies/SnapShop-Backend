@@ -1,0 +1,110 @@
+import type { FastifyPluginAsync } from 'fastify';
+import { migrateLegacyStorefrontSnapshot, ThemeConfigurationSchema } from '@snapshop/theme-contract';
+import { sql } from 'kysely';
+import { z } from 'zod';
+import type { Db } from '../db/index.js';
+import { audit, requireStore } from '../tenant.js';
+
+const uuid = z.string().uuid();
+const slug = z.string().trim().min(1).max(120).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+
+async function loadEditorConfig(db: Db, storeId: string) {
+  const active = await sql<{ theme_id: string; theme_slug: string; theme_version: string; draft_config: unknown; version: string; published_config: unknown | null; published_version: string | null; published_at: Date | null; draft: Record<string, unknown> | null }>`
+    select t.id::text as theme_id, t.slug as theme_slug, coalesce(i.theme_version,t.version,'1.0.0') as theme_version,
+      c.draft_config, coalesce(c.version,0)::text as version, c.published_config, c.published_version::text, c.published_at,
+      f.draft
+    from storefronts f join stores s on s.id=f.store_id
+    left join lateral (select case coalesce(f.draft #>> '{design,theme}', f.published #>> '{design,theme}', 'origin') when 'default' then 'origin' else coalesce(f.draft #>> '{design,theme}', f.published #>> '{design,theme}', 'origin') end as active_slug) a on true
+    join lateral (select candidate.id, candidate.slug, candidate.version from themes candidate
+      where candidate.slug = a.active_slug or (candidate.slug = 'origin' and not exists (select 1 from themes active where active.slug = a.active_slug))
+      order by (candidate.slug = a.active_slug) desc, (candidate.slug = 'origin') desc limit 1) t on true
+    left join store_theme_installations i on i.store_id=s.id and i.theme_id=t.id
+      left join store_theme_editor_configs c on c.store_id=s.id and c.theme_id=t.id
+    where s.id=${storeId}::uuid`.execute(db);
+  const row = active.rows[0];
+  if (!row) return null;
+  let configuration = row.draft_config;
+  let warnings: string[] = [];
+  if (!configuration) {
+    const migrated = migrateLegacyStorefrontSnapshot(row.draft ?? {}, row.theme_slug, row.theme_version);
+    if (!migrated.success) return { row, configuration: null, warnings: ['Existing theme data needs review before editor migration.'], migrationIssues: migrated.issues };
+    configuration = migrated.data;
+    warnings = migrated.warnings;
+  }
+  return { row, configuration, warnings, migrationIssues: [] };
+}
+
+export const themeEditorRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db }) => {
+  app.get('/stores/:storeId/theme-editor/config', { preHandler: requireStore(db, 'themes:manage') }, async (req, reply) => {
+    const { storeId } = req.tenant!;
+    const loaded = await loadEditorConfig(db, storeId);
+    if (!loaded) return reply.code(404).send({ error: 'theme_not_installed' });
+    return {
+      theme: { id: loaded.row.theme_id, slug: loaded.row.theme_slug, version: loaded.row.theme_version },
+      config: loaded.configuration,
+      version: Number(loaded.row.version),
+      publishedVersion: loaded.row.published_version === null ? null : Number(loaded.row.published_version),
+      publishedAt: loaded.row.published_at,
+      migrationWarnings: loaded.warnings,
+      migrationIssues: loaded.migrationIssues,
+    };
+  });
+
+  app.put('/stores/:storeId/theme-editor/config', { preHandler: requireStore(db, 'themes:manage') }, async (req, reply) => {
+    const tenant = req.tenant!;
+    const body = z.object({ expectedVersion: z.number().int().min(0), config: z.unknown(), description: z.string().trim().max(240).default('Draft saved') }).strict().parse(req.body);
+    const configuration = ThemeConfigurationSchema.safeParse(body.config);
+    if (!configuration.success) return reply.code(400).send({ error: 'invalid_theme_configuration', issues: configuration.error.issues.map(({ path, message }) => ({ path, message })) });
+    const current = await loadEditorConfig(db, tenant.storeId);
+    if (!current) return reply.code(404).send({ error: 'theme_not_installed' });
+    if (configuration.data.themeId !== current.row.theme_slug || configuration.data.themeVersion !== current.row.theme_version) return reply.code(409).send({ error: 'theme_configuration_mismatch' });
+
+    const saved = await db.transaction().execute(async (trx) => {
+      const locked = await trx.selectFrom('store_theme_editor_configs').select(['version']).where('store_id','=',tenant.storeId).where('theme_id','=',current.row.theme_id).forUpdate().executeTakeFirst();
+      const version = Number(locked?.version ?? 0);
+      if (version !== body.expectedVersion) return { conflict: true as const, version };
+      const nextVersion = version + 1;
+      await trx.insertInto('store_theme_editor_configs').values({ store_id: tenant.storeId, theme_id: current.row.theme_id, contract_version: configuration.data.contractVersion, draft_config: configuration.data, published_config: null, version: nextVersion, published_version: null, updated_by: tenant.userId, published_at: null })
+        .onConflict((conflict) => conflict.columns(['store_id','theme_id']).doUpdateSet({ contract_version: configuration.data.contractVersion, draft_config: configuration.data, version: nextVersion, updated_by: tenant.userId, updated_at: new Date() })).execute();
+      const homeSections = configuration.data.templates.home?.sections ?? [];
+      const pages = Object.fromEntries(Object.entries(configuration.data.templates).filter(([key]) => key.startsWith('page:')).map(([key, value]) => [key.slice(5), value.sections]));
+      await sql`update storefronts set draft = draft || jsonb_build_object('sections', ${JSON.stringify(homeSections)}::jsonb, 'pageSections', ${JSON.stringify(pages)}::jsonb)
+        where store_id=${tenant.storeId}::uuid`.execute(trx);
+      await trx.insertInto('store_theme_editor_revisions').values({ store_id: tenant.storeId, theme_id: current.row.theme_id, revision_number: nextVersion, config: configuration.data, revision_type: 'draft', description: body.description, created_by: tenant.userId }).execute();
+      await audit(trx, tenant, 'theme_editor.draft_saved', 'theme', current.row.theme_id, { version: nextVersion });
+      return { conflict: false as const, version: nextVersion };
+    });
+    if (saved.conflict) return reply.code(409).send({ error: 'theme_revision_conflict', currentVersion: saved.version });
+    return { ok: true, version: saved.version };
+  });
+
+  app.get('/stores/:storeId/theme-editor/revisions', { preHandler: requireStore(db, 'themes:manage') }, async (req) => {
+    const tenant = req.tenant!; const loaded = await loadEditorConfig(db, tenant.storeId);
+    if (!loaded) return { items: [] };
+    const items = await db.selectFrom('store_theme_editor_revisions').select(['id','revision_number','revision_type','description','created_by','created_at'])
+      .where('store_id','=',tenant.storeId).where('theme_id','=',loaded.row.theme_id).orderBy('revision_number','desc').limit(100).execute();
+    return { items: items.map((item) => ({ ...item, revision_number: Number(item.revision_number) })) };
+  });
+
+  app.post('/stores/:storeId/theme-editor/revisions/:revisionId/restore', { preHandler: requireStore(db, 'themes:manage') }, async (req, reply) => {
+    const tenant = req.tenant!; const { revisionId } = z.object({ revisionId: uuid }).parse(req.params);
+    const loaded = await loadEditorConfig(db, tenant.storeId); if (!loaded) return reply.code(404).send({ error: 'theme_not_installed' });
+    const restored = await db.transaction().execute(async (trx) => {
+      const revision = await trx.selectFrom('store_theme_editor_revisions').select(['config','revision_number']).where('id','=',revisionId).where('store_id','=',tenant.storeId).where('theme_id','=',loaded.row.theme_id).executeTakeFirst();
+      if (!revision) return null;
+      const config = ThemeConfigurationSchema.safeParse(revision.config); if (!config.success) return false;
+      const current = await trx.selectFrom('store_theme_editor_configs').select('version').where('store_id','=',tenant.storeId).where('theme_id','=',loaded.row.theme_id).forUpdate().executeTakeFirst();
+      const nextVersion = Number(current?.version ?? 0) + 1;
+      await trx.updateTable('store_theme_editor_configs').set({ draft_config: config.data, version: nextVersion, updated_by: tenant.userId, updated_at: new Date() }).where('store_id','=',tenant.storeId).where('theme_id','=',loaded.row.theme_id).execute();
+      const homeSections = config.data.templates.home?.sections ?? [];
+      const pages = Object.fromEntries(Object.entries(config.data.templates).filter(([key]) => key.startsWith('page:')).map(([key, value]) => [key.slice(5), value.sections]));
+      await sql`update storefronts set draft = draft || jsonb_build_object('sections', ${JSON.stringify(homeSections)}::jsonb, 'pageSections', ${JSON.stringify(pages)}::jsonb) where store_id=${tenant.storeId}::uuid`.execute(trx);
+      await trx.insertInto('store_theme_editor_revisions').values({ store_id: tenant.storeId, theme_id: loaded.row.theme_id, revision_number: nextVersion, config: config.data, revision_type: 'restored', description: `Restored revision ${revision.revision_number}`, created_by: tenant.userId }).execute();
+      await audit(trx, tenant, 'theme_editor.revision_restored', 'theme', loaded.row.theme_id, { revisionId, restoredFrom: Number(revision.revision_number), version: nextVersion });
+      return nextVersion;
+    });
+    if (restored === null) return reply.code(404).send({ error: 'revision_not_found' });
+    if (restored === false) return reply.code(409).send({ error: 'revision_configuration_invalid' });
+    return { ok: true, version: restored };
+  });
+};
