@@ -134,7 +134,16 @@ export async function buildApp({ db, verifyToken, corsOrigins = [], rateLimitMax
       }
     },
   };
-  const app = Fastify({ logger: process.env.NODE_ENV !== 'test' ? { level:process.env.LOG_LEVEL??'info', stream:logStream } : false });
+  const isRender = Boolean(process.env.RENDER_SERVICE_ID);
+  const app = Fastify({
+    logger: process.env.NODE_ENV !== 'test' ? { level:process.env.LOG_LEVEL??'info', stream:logStream } : false,
+    // Render forwards public traffic from loopback. Trust only that proxy
+    // address so rate limits use each visitor's forwarded client IP instead
+    // of making every Render visitor share the loopback IP bucket.
+    trustProxy: isRender
+      ? (address) => address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
+      : false,
+  });
 
   app.removeContentTypeParser('application/json');
   app.addContentTypeParser('application/json', { parseAs:'buffer' }, (req, body, done) => {
