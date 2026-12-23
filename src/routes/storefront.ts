@@ -33,7 +33,9 @@ const storefrontSection = z.object({
   id: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
   type: z.enum(['announcement', 'header', 'hero', 'slideshow', 'featured-products', 'collection-grid', 'collection-list', 'fashion-categories', 'rich-text', 'image-text', 'video', 'image-gallery', 'benefits', 'faq', 'testimonials', 'promotional-banner', 'logo-showcase', 'socials', 'footer']),
   enabled: z.boolean(),
-  settings: z.record(z.string(), z.union([z.string().max(2000), z.number().finite().min(0).max(100), z.boolean()])).default({}),
+  // Section settings include pixel dimensions such as hero height (620px),
+  // alongside small counts and speeds. A 0–100 ceiling rejects valid theme presets.
+  settings: z.record(z.string(), z.union([z.string().max(2000), z.number().finite().min(0).max(2000), z.boolean()])).default({}),
 }).strict();
 const storefrontSections = z.object({ sections: z.array(storefrontSection).max(30), pageHandle: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(120).nullable().optional() }).refine(
   ({ sections }) => new Set(sections.map(({ id }) => id)).size === sections.length,
