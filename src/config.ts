@@ -3,7 +3,8 @@ import { z } from 'zod';
 const schema = z.object({
   PORT: z.coerce.number().default(4000),
   DATABASE_URL: z.string().min(1),
-  SUPABASE_JWT_SECRET: z.string().min(16),
+  SUPABASE_URL: z.string().url(),
+  SUPABASE_JWT_SECRET: z.string().min(16).optional(),
   CORS_ORIGINS: z.string().default('http://localhost:3000'),
   RATE_LIMIT_MAX: z.coerce.number().default(300),
   APP_CREDENTIALS_ENCRYPTION_KEY: z.string().optional(),
