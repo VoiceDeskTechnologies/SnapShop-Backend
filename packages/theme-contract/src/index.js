@@ -111,6 +111,19 @@ export const ThemeManifestSchema = z.object({
   }
 });
 
+// These slots surround required commerce controls. Neither slot owns checkout or inventory.
+const commonSections = ['announcement', 'rich-text', 'benefits', 'promotional-banner', 'featured-products'];
+export const commerceSlots = ['product', 'collection', 'cart'].flatMap(type =>
+  ['before', 'after'].map(position => ({
+    key: type + ':' + position, type, position,
+    name: ({ product: 'Product', collection: 'Collection', cart: 'Cart' })[type] + (position === 'before' ? ' - Above' : ' - Below'),
+    allowed: [...commonSections,
+      ...(type !== 'cart' ? ['hero', 'image-text', 'video', 'image-gallery'] : []),
+      ...(type === 'product' ? ['faq', 'testimonials'] : []),
+      ...(type === 'collection' ? ['collection-grid'] : []),
+    ],
+  })));
+
 export const ThemeConfigurationSchema = z.object({
   contractVersion: z.literal(THEME_CONTRACT_VERSION),
   themeId: identifier,
@@ -121,7 +134,18 @@ export const ThemeConfigurationSchema = z.object({
   appEmbeds: z.array(z.object({ id: identifier, appId: identifier, enabled: z.boolean(), settings: z.record(z.string(), jsonValue).default({}) }).strict()).max(100).default([]),
   sourceVersion: z.number().int().min(0).default(0),
   metadata: z.object({ migrationWarnings: z.array(z.string().max(500)).max(100).default([]), legacySnapshot: jsonValue.optional() }).strict().default({}),
-}).strict();
+}).strict().superRefine(({ templates }, context) => {
+  for (const slot of commerceSlots) {
+    const sections = templates[slot.key]?.sections ?? [];
+    const ids = new Set();
+    for (const [index, section] of sections.entries()) {
+      if (index >= 30 || !slot.allowed.includes(section.type) || ids.has(section.id)) {
+        context.addIssue({ code: 'custom', path: ['templates', slot.key, 'sections', index], message: 'Invalid, duplicate or unsupported commerce section.' });
+      }
+      ids.add(section.id);
+    }
+  }
+});
 
 function checkSettings(definitions, values, path, issues) {
   for (const definition of definitions ?? []) {

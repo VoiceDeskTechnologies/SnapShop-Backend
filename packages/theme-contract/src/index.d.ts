@@ -14,6 +14,9 @@ export declare const ThemeSectionInstanceSchema: z.ZodType<ThemeSectionInstance>
 export declare const ThemeTemplateSchema: z.ZodTypeAny;
 export declare const ThemeSectionGroupSchema: z.ZodTypeAny;
 export declare const ThemeManifestSchema: z.ZodType<ThemeManifest>;
+export declare const commerceSlots: readonly {
+  key: string; type: 'product' | 'collection' | 'cart'; position: 'before' | 'after'; name: string; allowed: readonly string[];
+}[];
 export declare const ThemeConfigurationSchema: z.ZodType<ThemeConfiguration>;
 export declare function validateThemeConfiguration(manifest: unknown, configuration: unknown): { success: boolean; issues: { path: (string | number)[]; message: string }[]; warnings: string[]; data?: ThemeConfiguration };
 export declare function migrateLegacyStorefrontSnapshot(snapshot: unknown, themeId: string, themeVersion?: string): { success: true; data: ThemeConfiguration; warnings: string[] } | { success: false; issues: { path: (string | number)[]; message: string }[] };
