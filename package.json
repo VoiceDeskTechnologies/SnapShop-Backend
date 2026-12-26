@@ -11,7 +11,8 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/src/server.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run --exclude \"dist/**\""
+    "test": "vitest run --exclude \"dist/**\"",
+    "test:workspaces": "node --import tsx test/browser-workspaces.mjs"
   },
   "dependencies": {
     "@fastify/cors": "^11.4.3",
@@ -31,6 +32,7 @@
     "@electric-sql/pglite": "^0.6.1",
     "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
+    "playwright-core": "^1.66.1",
     "tsx": "^4.23.15",
     "typescript": "5.9",
     "vitest": "^5.1.2"

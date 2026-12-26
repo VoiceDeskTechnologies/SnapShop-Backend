@@ -1,0 +1,235 @@
+// Run with tsx after building the adjacent frontend. No cloud credentials required.
+import headings from './workspace-headings.json' with {type:'json'};
+import { chromium } from 'playwright-core';
+import { createTestDb } from './helpers.ts';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdir, readdir, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
+import assert from 'node:assert/strict';
+import { setTimeout as pause } from 'node:timers/promises';
+
+const frontend = resolve(process.env.FRONTEND_DIR || fileURLToPath(new URL('../../frontend/', import.meta.url)));
+const output = resolve(process.env.REPORT_DIR || join(tmpdir(), 'snapshop-workspaces'));
+await mkdir(output, { recursive:true });
+const t = await createTestDb(undefined, undefined, undefined, 20000);
+const auth = createServer();
+let next, browser;
+try {
+  const email = 'owner@example.test';
+  const owner = await t.addUser(email);
+  const user = { id: owner, email, aud:'authenticated', role:'authenticated', user_metadata:{full_name:'Casey Lane'}, app_metadata:{} };
+  auth.on('request', (req,res) => {
+    const ok = req.url === '/auth/v1/user' && req.headers.authorization === 'Bearer ' + owner;
+    res.writeHead(ok ? 200 : 401, {'Content-Type':'application/json'});
+    res.end(JSON.stringify(ok ? user : {message:'Unknown test session'}));
+  });
+  await new Promise(resolve => auth.listen(0, '127.0.0.1', resolve));
+  const api = await t.app.listen({host:'127.0.0.1',port:0});
+  async function request(url, payload, method = payload ? 'POST' : 'GET') {
+    const r = await t.app.inject({method, url:'/v1'+url, payload, headers:{authorization:'Bearer '+owner}});
+    assert.ok(r.statusCode < 300, url+' '+r.body);
+    return r.json();
+  }
+  const sql = async (query,...args) => (await t.client.query(query,args)).rows[0];
+  const {id:storeId} = await request('/stores',{name:'Kingston Design Collective'});
+  const base = '/stores/'+storeId;
+  await sql("insert into platform_admins(user_id,email,role) values ($1,$2,'SUPER_ADMIN')",owner,email);
+  const {id:plan} = await sql("select id from platform_subscription_plans where monthly_price_cents>0 order by monthly_price_cents desc limit 1");
+  await sql("update platform_subscriptions set status='active', plan_id=$1 where store_id=$2",plan,storeId);
+  await request(base+'/settings/payments',{values:{payment_snap_enabled:true}},'PUT');
+  const {id:productId} = await request(base+'/products',{title:'Canvas tote',priceCents:2900,status:'active',quantity:15});
+  const {id:collectionId} = await sql("insert into collections(store_id,title,handle) values ($1,'Field notes','field-notes') returning id",storeId);
+  const {id:orderId} = await sql("insert into orders(store_id,order_number,email,currency,total_cents,payment_status) values ($1,1005,'buyer@example.test','USD',2900,'paid') returning id",storeId);
+  const {id:domainId} = await sql("insert into store_domains(store_id,hostname) values ($1,'shop.example.test') returning id",storeId);
+  const {id:themeId,slug} = await sql("select id, slug from themes where slug='fashion-snapshop'");
+  const {ticket} = await request(base+'/support/tickets',{subject:'Delivery options',message:'Which delivery options are available?'});
+  const {topic} = await request(base+'/forum/topics',{title:'New arrivals',category:'products',body:'How do you organize a new collection?'});
+  const appSlug = 'snap-reviews';
+  const {app} = await request(base+'/apps/'+appSlug);
+  await request(base+'/apps/'+appSlug+'/install',{permissions:app.permissions,permissionApproval:true});
+  const values = {merchantId:owner,storeId,domainId,orderId,themeId,slug,productId,collectionId,ticketId:ticket.id,topicId:topic.id,appSlug,module:'unknown-module'};
+  const port=process.env.TEST_PORT || '31876';
+  const origin = 'http://127.0.0.1:'+port;
+  next = spawn(process.execPath,['node_modules/next/dist/bin/next','start','-p',port,'-H','127.0.0.1'],{
+    cwd:frontend,windowsHide:true,stdio:'inherit',env:{ ...process.env,NEXT_TELEMETRY_DISABLED:'1',NEXT_PUBLIC_API_URL:api,
+      NEXT_PUBLIC_SUPABASE_URL:'http://127.0.0.1:'+auth.address().port,NEXT_PUBLIC_SUPABASE_ANON_KEY:'local-test' }
+  });
+  for(let n=0;n<100;n++){
+    assert.equal(next.exitCode,null);
+    if(await fetch(origin+'/icon.svg').catch(()=>false)) break;
+    await pause(150);
+  }
+  browser = await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,args:['--no-proxy-server']});
+  const context = await browser.newContext({viewport:{width:320,height:760},hasTouch:true});
+  const session = {access_token:owner,refresh_token:'test',expires_in:3600,expires_at:Math.ceil(Date.now()/1000)+3600,token_type:'bearer',user};
+  await context.addCookies([{url:origin,name:'sb-127-auth-token',value:'base64-'+Buffer.from(JSON.stringify(session)).toString('base64url')}]);
+  await context.route('**/*',route=>{
+    const req=route.request();
+    if(new URL(req.url()).origin!==origin || req.headers()['next-router-prefetch']) return route.abort();
+    return route.continue();
+  });
+  const redirects = {'/admin/support/[ticketId]':'/admin/support?ticket='+ticket.id,'/settings/staff':'/settings/users','/settings/locations':'/settings/shipping?tab=locations','/settings/navigation':'/online-store/navigation','/settings/plan':'/billing-plan','/settings/payments/paypal/callback':'/settings/payments?paypalError=permission_not_granted'};
+  const routes=[];
+  for(const root of ['(app)','admin']){
+    const files=await readdir(join(frontend,'src/app',root),{recursive:true});
+    for(const file of files.filter(f=>f.endsWith('page.tsx')).sort()){
+      const pattern=(root==='admin'?'/admin/':'/')+file.replaceAll('\\','/').replace(/\/?page\.tsx$/,'');
+      for(const section of pattern.includes('[section]')?['billing','markets','brand','metafields','languages','gift-cards','shipping-configuration','payments-configuration']:['']){
+        const key=pattern.replace(/\/$/,'').replace('[section]',section);
+        const url=key.replace(/\[(\w+)\]/g,(_,k)=>values[k])+(key==='/platform-checkout'?'?purpose=plan&interval=monthly&id='+plan:'');
+        routes.push({key,url,expected:redirects[key] || url.replace(/^\/dashboard\/apps/,'/apps')});
+      }
+    }
+  }
+  assert.deepEqual(routes.map(r=>r.key).sort(),Object.keys(headings).sort());
+  const page=await context.newPage();
+  const errors=[];
+  page.on('pageerror',e=>errors.push(e.message.slice(0,160)));
+  page.on('response',r=>{if(r.status()>=400 && !r.url().endsWith('unknown-module')) errors.push(r.status()+' '+new URL(r.url()).pathname)});
+  const results=[];
+  for(const {key,url,expected} of routes){
+    if(process.env.ONLY && !new RegExp(process.env.ONLY).test(key)) continue;
+    errors.length=0;
+    const row={key,issues:[]};
+    results.push(row);
+    try{
+      await page.setViewportSize({width:320,height:780});
+      const response=await page.goto(origin+url,{waitUntil:'load',timeout:25000});
+      const fallback=key==='/[module]';
+      if(expected!==url) await page.waitForURL(origin+expected,{timeout:5000});
+      await page.waitForTimeout(150);
+      const main=page.locator('main').first();
+      const body=await page.locator('body').innerText();
+      if(fallback){
+        assert.match(body,/404|not found/i);
+        row.heading='404';
+      }else{
+        if(page.url()!==origin+expected || response.status()>=400) row.issues.push(response.status()+' '+page.url());
+        await main.locator('h1,h2').first().waitFor({state:'attached',timeout:5000});
+        row.heading=(await main.locator('h1').count()?await main.locator('h1').first().textContent():await main.locator('h2').first().textContent({timeout:1200}).catch(()=>''))||body.slice(-65);
+        assert.equal(row.heading,headings[key]);
+        const notices=await main.locator('[role=alert]:visible').allInnerTexts();
+        page.setDefaultTimeout(3500);
+        if(key==='/settings/payments/paypal/callback'){
+          assert.ok(notices.some(n=>n.includes('permission_not_granted')));
+        }else if(notices.length)row.issues.push(...notices.map(n=>n.slice(0,120)));
+        if(key!=='/online-store/editor'){
+          const search=page.getByRole('button',{name:'Search workspace'});
+          await search.click();
+          const dialog=page.getByRole('dialog',{name:'Workspace search'});
+          const admin=key.startsWith('/admin');
+          await dialog.getByRole('searchbox').fill(admin?'Merchants':'Orders');
+          await dialog.locator(admin?'a[href="/admin/merchants"]':'a[href="/orders"]').waitFor();
+          await dialog.getByRole('button',{name:'Close search'}).click();
+          await dialog.waitFor({state:'hidden'});
+          const menu=page.getByRole('button',{name:admin?'Open admin navigation menu':'Open main navigation menu'});
+          const panel=page.locator('[id="'+await menu.getAttribute('aria-controls')+'"]');
+          await menu.click();
+          await panel.waitFor();
+          assert.ok(await panel.evaluate(el=>el.getBoundingClientRect().right<=innerWidth && el.getBoundingClientRect().left>=0),'Mobile menu outside viewport');
+          await page.keyboard.press('Escape');
+          await panel.waitFor({state:'hidden'});
+        }
+        if(/application error|couldn.t load|could not be loaded|unexpected error|404:|this page could not be found/i.test(body))row.issues.push(body.slice(-150));
+        for(const width of [320,390,768,1024,1440]){
+          await page.setViewportSize({width,height:840});
+          await page.waitForTimeout(55);
+          const defects=await page.evaluate(()=>{
+            const w=document.documentElement.clientWidth;
+            const notes=[];
+            if(document.documentElement.scrollWidth>w)notes.push('document '+document.documentElement.scrollWidth);
+            for(const e of document.querySelectorAll('main,header,main form,main .snap-card,main .snap-page-header,main input,main select,main button,main a')){
+              const r=e.getBoundingClientRect();
+              if(!r.width||r.width<3||e.closest('.sr-only'))continue;
+              const clipped=['MAIN','HEADER','FORM','SECTION'].includes(e.tagName)&&e.scrollWidth>e.clientWidth+3&&getComputedStyle(e).overflowX==='visible';
+              if(!clipped&&r.left>=-1&&r.right<=w+1)continue;
+              let p=e.parentElement;
+              while(p&&p!==document.body&&!['auto','scroll'].includes(getComputedStyle(p).overflowX))p=p.parentElement;
+              if(p!==document.body)continue;
+              notes.push(e.tagName+' '+(e.innerText||e.className).slice(0,28).replaceAll('\n',' ')+' '+Math.round(r.right)+'/'+e.scrollWidth);
+              if(notes.length>=3)break;
+            }
+            return notes;
+          });
+          if(defects.length)row.issues.push([width,...defects]);
+          if(width===320 && (defects.length||process.env.CAPTURE))await page.screenshot({path:join(output,key.slice(1).replaceAll('/','-')+'.png')});
+        }
+        await page.setViewportSize({width:320,height:780});
+        if(key==='/admin/merchants'){
+          await main.locator('input[name=q]').fill('no-results');
+          await main.getByRole('button',{name:'Search',exact:true}).click();
+          await main.getByText('No matching merchants.').waitFor();
+          await main.locator('input[name=q]').fill(email);
+          await main.getByRole('button',{name:'Search',exact:true}).click();
+          await main.getByRole('link',{name:'Manage',exact:true}).click();
+          await page.waitForURL(origin+'/admin/merchants/'+owner);
+        }
+        if(key==='/apps/installed'){
+          await main.locator('summary').first().click();
+          await main.getByRole('button',{name:'Pause app'}).waitFor();
+          await main.locator('summary').first().click();
+          await main.getByRole('link',{name:'Settings',exact:true}).click();
+          await page.waitForURL(origin+'/apps/'+appSlug+'/settings');
+        }
+        if(key==='/online-store/editor'){
+          const hero=page.locator('.ssc-hero:not(.ssc-hero-has-image) .ssc-hero-copy').first();
+          assert.notEqual(await hero.evaluate(el=>getComputedStyle(el).color),'rgb(255, 255, 255)');
+        }
+        if(key==='/analytics/live-view'){
+          await page.getByRole('button',{name:'Pause live updates'}).click();
+          await page.getByRole('button',{name:'Resume live updates'}).click();
+        }
+        if(key==='/products/new'||key==='/products/[productId]'){
+          const rail=main.getByRole('region',{name:'Variant details'});
+          assert.ok(await rail.evaluate(el=>{el.scrollLeft=el.scrollWidth; return el.scrollLeft>0&&document.documentElement.scrollWidth===window.innerWidth}));
+        }
+        if(key==='/settings/brand'){
+          const input=main.locator('input[name=brand_display_name]');
+          await input.fill('Kingston Studio');
+          await main.getByRole('button',{name:'Save settings'}).click();
+          await main.getByText('Settings saved.',{exact:true}).waitFor();
+          await page.reload();
+          assert.equal(await input.inputValue(),'Kingston Studio');
+          row.saved='Kingston Studio';
+        }
+        if(['/products/new','/products/[productId]','/collections/new','/collections/[collectionId]'].includes(key)){
+          const collection=key.startsWith('/collections');
+          const title=key.endsWith('/new')?'Summer edition':'Winter edition';
+          await main.locator('input[name=title]').fill(title);
+          await main.getByRole('button',{name:collection?'Save collection':'Save',exact:true}).click();
+          if(key.endsWith('/new')) await page.waitForURL(/\/(products|collections)\/[0-9a-f-]{36}$/, {timeout:8000});
+          else await main.getByText(collection?'Collection saved.':'Product saved.',{exact:true}).waitFor();
+          const saved=await sql('select id from '+(collection?'collections':'products')+' where store_id=$1 and title=$2',storeId,title);
+          assert.ok(saved,await main.innerText().then(s=>s.slice(0,220)));
+          await page.goto(origin+(collection?'/collections/':'/products/')+saved.id);
+          assert.equal(await page.locator('main input[name=title]').inputValue(),title);
+          row.saved=title;
+        }
+        if(key==='/admin/announcements'){
+          await main.locator('input[name=title]').fill('Local test notice');
+          await main.locator('textarea[name=message]').fill('Check your shipping settings.');
+          await main.getByRole('button',{name:'Create announcement'}).click();
+          await main.getByText('Local test notice',{exact:true}).first().waitFor();
+          await page.reload();
+          await main.getByText('Local test notice',{exact:true}).first().waitFor();
+          row.saved='Local test notice';
+        }
+      }
+    }catch(e){row.issues.push(e.message.slice(0,200))}
+    row.issues.push(...new Set(errors));
+    console.log(JSON.stringify(row));
+    await writeFile(join(output,'results.json'),JSON.stringify(results,null,2));
+  }
+  assert.ok(results.length,'No matching routes');
+  assert.equal(results.filter(r=>r.issues.length).length,0);
+}finally{
+  await browser?.close();
+  next?.kill();
+  auth.close();
+  await t.app.close();
+  await t.db.destroy();
+
+}

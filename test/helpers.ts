@@ -20,11 +20,11 @@ export const AUTH_STUB = `
 `;
 
 /** In-memory Postgres (PGlite) with the real migration applied. */
-export async function createTestDb(verifyToken?: TokenVerifier, appCredentialsEncryptionKey?:string, observabilityIngestSecret?:string) {
+export async function createTestDb(verifyToken?: TokenVerifier, appCredentialsEncryptionKey?:string, observabilityIngestSecret?:string, rateLimitMax?: number) {
   const client = await PGlite.create({ extensions: { pgcrypto } });
   const db: Db = new Kysely<Database>({ dialect: pgliteDialect(client) });
   await client.exec(AUTH_STUB);
-  const migrationDir = fileURLToPath(new URL('../supabase/migrations/', import.meta.url));
+  const migrationDir = process.env.SNAPSHOP_TEST_MIGRATIONS || fileURLToPath(new URL('../supabase/migrations/', import.meta.url));
   const migrations = readdirSync(migrationDir).filter((name) => /^\d+_[a-z0-9_]+\.sql$/.test(name)).sort();
   for (const name of migrations) {
     await client.exec(readFileSync(resolve(migrationDir, name), 'utf8'));
@@ -50,6 +50,7 @@ export async function createTestDb(verifyToken?: TokenVerifier, appCredentialsEn
   }
 
   const app = await buildApp({
+    rateLimitMax,
     db,
     appCredentialsEncryptionKey,
     observabilityIngestSecret,
