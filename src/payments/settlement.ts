@@ -34,7 +34,7 @@ export async function settleStripePayment(db: Db, input: {
     const inventoryWarning = payment.metadata.inventoryReservation !== 'at_order' && lines.length > 0
       ? !await decrementInventory(trx, payment.store_id, lines) : false;
     await trx.updateTable('stripe_store_payments').set({ status: 'succeeded', updated_at: new Date() }).where('id', '=', payment.id).execute();
-    await trx.updateTable('orders').set({ payment_status: 'paid', paid_at: new Date() }).where('id', '=', payment.order_id).where('store_id', '=', payment.store_id).execute();
+    await trx.updateTable('orders').set({ payment_method: 'stripe', payment_status: 'paid', paid_at: new Date() }).where('id', '=', payment.order_id).where('store_id', '=', payment.store_id).execute();
     if (order.discount_code) await trx.updateTable('discount_codes').set((eb) => ({ usage_count: eb('usage_count', '+', 1), updated_at: new Date() }))
       .where('store_id', '=', payment.store_id).where('code', '=', order.discount_code).execute();
     return { ok: true as const, alreadyCompleted: false, inventoryWarning };
@@ -59,7 +59,7 @@ export async function settlePayPalOrder(db: Db, input: {
     const inventoryWarning = transaction.metadata.inventoryReservation !== 'at_order' && lines.length > 0
       ? !await decrementInventory(trx, transaction.store_id!, lines) : false;
     await trx.updateTable('paypal_transactions').set({ status: 'captured', paypal_capture_id: input.captureId, updated_at: new Date() }).where('id', '=', transaction.id).execute();
-    await trx.updateTable('orders').set({ payment_status: 'paid', paypal_capture_id: input.captureId, paid_at: new Date() }).where('id', '=', transaction.order_id!).where('store_id', '=', transaction.store_id!).execute();
+    await trx.updateTable('orders').set({ payment_method: 'paypal', payment_status: 'paid', paypal_capture_id: input.captureId, paid_at: new Date() }).where('id', '=', transaction.order_id!).where('store_id', '=', transaction.store_id!).execute();
     if (order.discount_code) await trx.updateTable('discount_codes').set((eb) => ({ usage_count: eb('usage_count', '+', 1), updated_at: new Date() }))
       .where('store_id', '=', transaction.store_id!).where('code', '=', order.discount_code).execute();
     return { ok: true as const, alreadyCompleted: false, inventoryWarning };
@@ -67,15 +67,22 @@ export async function settlePayPalOrder(db: Db, input: {
   return result.ok ? { ...result, storeId:transaction.store_id, orderId: transaction.order_id, orderNumber: order.order_number } : result;
 }
 
-export async function recordStripeRefund(db: Db, input: { paymentIntentId:string; connectedAccountId:string; refundedAmountCents:number }) {
+export async function recordStripeRefund(db: Db, input: { paymentIntentId:string; connectedAccountId:string; refundedAmountCents:number; resolvedIds: string[] }) {
   const payment = await db.selectFrom('stripe_store_payments as p').innerJoin('store_stripe_accounts as a','a.store_id','p.store_id')
     .select(['p.id','p.store_id','p.order_id','p.amount_cents','p.refunded_amount_cents','a.account_id'])
     .where('p.payment_intent_id','=',input.paymentIntentId).executeTakeFirst();
   if (!payment || payment.account_id !== input.connectedAccountId) return { ok:false as const, error:'payment_not_found' };
   if (!Number.isSafeInteger(input.refundedAmountCents) || input.refundedAmountCents < 0 || input.refundedAmountCents > Number(payment.amount_cents)) return { ok:false as const, error:'refund_amount_invalid' };
   const updated = await db.transaction().execute(async (trx) => {
+    const order = await trx.selectFrom('orders').select('payment_status').where('id','=',payment.order_id)
+      .where('store_id','=',payment.store_id).forUpdate().executeTakeFirstOrThrow();
+    if (!['paid','partially_refunded','refunded'].includes(order.payment_status)) throw new Error('payment_not_settled');
+    await trx.updateTable('orders').set({ payment_details: sql`payment_details - 'pendingRefundId'` })
+      .where('id','=',payment.order_id).where('store_id','=',payment.store_id)
+      .where(sql<boolean>`payment_details->>'pendingRefundId' = any(${input.resolvedIds}::text[])`).execute();
     const current = await trx.selectFrom('stripe_store_payments').select(['refunded_amount_cents','amount_cents']).where('id','=',payment.id).forUpdate().executeTakeFirstOrThrow();
     const amount = Math.max(Number(current.refunded_amount_cents),input.refundedAmountCents);
+    if (amount === 0) return { refundedAmountCents: 0, status: order.payment_status };
     const status = amount >= Number(current.amount_cents) ? 'refunded' : amount > 0 ? 'partially_refunded' : 'succeeded';
     await trx.updateTable('stripe_store_payments').set({ refunded_amount_cents:sql`${amount}`,status,updated_at:new Date() }).where('id','=',payment.id).execute();
     await trx.updateTable('orders').set({ payment_status:status }).where('id','=',payment.order_id).where('store_id','=',payment.store_id).execute();
@@ -89,6 +96,12 @@ export async function recordPayPalRefund(db: Db, input: { captureId:string; refu
   if (!transaction || transaction.purpose !== 'store_order' || !transaction.store_id || !transaction.order_id) return { ok:false as const, error:'payment_order_not_found' };
   if (!Number.isSafeInteger(input.refundedAmountCents) || input.refundedAmountCents <= 0 || transaction.currency.trim().toUpperCase() !== input.currency.trim().toUpperCase()) return { ok:false as const, error:'refund_amount_invalid' };
   const updated = await db.transaction().execute(async (trx) => {
+    const order = await trx.selectFrom('orders').select('payment_status').where('id','=',transaction.order_id!)
+      .where('store_id','=',transaction.store_id!).forUpdate().executeTakeFirstOrThrow();
+    if (!['paid','partially_refunded','refunded'].includes(order.payment_status)) throw new Error('payment_not_settled');
+    await trx.updateTable('orders').set({ payment_details: sql`payment_details - 'pendingRefundId'` })
+      .where('id','=',transaction.order_id!).where('store_id','=',transaction.store_id!)
+      .where(sql<boolean>`payment_details->>'pendingRefundId' = ${input.refundId}`).execute();
     await trx.insertInto('payment_provider_refunds').values({ provider:'paypal',refund_id:input.refundId,store_id:transaction.store_id!,order_id:transaction.order_id!,amount_cents:input.refundedAmountCents,currency:input.currency.toUpperCase() })
       .onConflict((oc)=>oc.columns(['provider','refund_id']).doNothing()).execute();
     const total = await trx.selectFrom('payment_provider_refunds').select((eb)=>eb.fn.sum<string>('amount_cents').as('amount')).where('provider','=','paypal').where('order_id','=',transaction.order_id!).executeTakeFirst();

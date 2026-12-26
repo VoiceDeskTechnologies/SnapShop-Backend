@@ -6,6 +6,13 @@ import { audit, requireStore } from '../tenant.js';
 import { decrementInventory } from '../inventory.js';
 import { sendOrderEmail, type OrderEmailKey } from '../order-email.js';
 
+// Earlier dashboard orders only recorded their origin in the audit log.
+const methodExpression = sql<string | null>`coalesce(orders.payment_method, case when exists (
+  select 1 from audit_logs a where a.store_id = orders.store_id and a.entity_type = 'order'
+    and a.entity_id = orders.id::text and a.action = 'order.created_manually'
+) then 'Manual' end)`;
+const paymentMethod = methodExpression.as('payment_method');
+
 const listQuery = z.object({
   q: z.string().trim().max(100).optional(),
   status: z.enum(['open', 'cancelled', 'closed']).optional(),
@@ -27,7 +34,7 @@ const fulfillBody = z.object({
   items: z.array(z.object({ orderItemId: z.string().uuid(), quantity: z.number().int().min(1).max(999) })).min(1).max(50),
   trackingCompany: z.string().trim().max(100).optional().default(''),
   trackingNumber: z.string().trim().max(120).optional().default(''),
-  trackingUrl: z.string().trim().max(2000).url().optional().or(z.literal('')).default(''),
+  trackingUrl: z.string().trim().max(2000).url().regex(/^https?:\/\//i).optional().or(z.literal('')).default(''),
 }).refine((value) => new Set(value.items.map((item) => item.orderItemId)).size === value.items.length, 'duplicate_order_item');
 
 export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionKey?: string }> = async (app, { db, appCredentialsEncryptionKey }) => {
@@ -35,7 +42,7 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
     const tenant = req.tenant!;
     const { orderId } = z.object({ storeId: z.string().uuid(), orderId: z.string().uuid() }).parse(req.params);
     const result = await db.transaction().execute(async (trx) => {
-      const order = await trx.selectFrom('orders').select(['id', 'order_number', 'payment_method', 'payment_status', 'status']).where('id', '=', orderId).where('store_id', '=', tenant.storeId).forUpdate().executeTakeFirst();
+      const order = await trx.selectFrom('orders').select(['id', 'order_number', paymentMethod, 'payment_status', 'status']).where('id', '=', orderId).where('store_id', '=', tenant.storeId).forUpdate().executeTakeFirst();
       if (!order) return { error: 'order_not_found' as const };
       if (order.status === 'cancelled') return { alreadyCancelled: true as const, order };
       if (order.status !== 'open') return { error: 'order_not_open' as const };
@@ -52,14 +59,26 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
   app.get('/stores/:storeId/orders/:orderId', { preHandler: requireStore(db, 'orders:read') }, async (req, reply) => {
     const { storeId } = req.tenant!;
     const { orderId } = z.object({ storeId: z.string().uuid(), orderId: z.string().uuid() }).parse(req.params);
-    const order = await db.selectFrom('orders').selectAll().where('id', '=', orderId).where('store_id', '=', storeId).executeTakeFirst();
+    const order = await db.selectFrom('orders').selectAll().select([methodExpression.as('effective_method'), sql<boolean>`payment_details->>'pendingRefundId' is not null`.as('refund_pending')]).where('id', '=', orderId).where('store_id', '=', storeId).executeTakeFirst();
     if (!order) return reply.code(404).send({ error: 'order_not_found' });
-    const [items, fulfillments] = await Promise.all([
+    const provider = order.effective_method === 'stripe'
+      ? await db.selectFrom('stripe_store_payments').select('refunded_amount_cents').where('store_id','=',storeId)
+        .where('order_id','=',order.id).where('status','in',['succeeded','partially_refunded','refunded']).executeTakeFirst()
+      : order.effective_method === 'paypal'
+        ? await db.selectFrom('paypal_transactions').select('refunded_amount_cents').where('store_id','=',storeId)
+          .where('order_id','=',order.id).where('purpose','=','store_order').where('status','in',['captured','partially_refunded','refunded']).executeTakeFirst()
+        : undefined;
+    const [items, fulfillments, cancellation] = await Promise.all([
       db.selectFrom('order_items').selectAll().where('order_id', '=', order.id).where('store_id', '=', storeId).orderBy('id').execute(),
       db.selectFrom('order_fulfillments').selectAll().where('order_id', '=', order.id).where('store_id', '=', storeId).orderBy('created_at', 'desc').execute(),
+      order.status === 'cancelled' ? db.selectFrom('audit_logs').select('created_at')
+        .where('store_id', '=', storeId).where('entity_type', '=', 'order').where('entity_id', '=', order.id)
+        .where('action', '=', 'order.cancelled').orderBy('created_at', 'desc').executeTakeFirst() : undefined,
     ]);
     const fulfillmentItems = fulfillments.length ? await db.selectFrom('order_fulfillment_items').selectAll().where('store_id', '=', storeId).where('fulfillment_id', 'in', fulfillments.map((item) => item.id)).execute() : [];
-    return { order: { ...order, subtotal_cents: Number(order.subtotal_cents), discount_cents: Number(order.discount_cents), shipping_cents: Number(order.shipping_cents), tax_cents: Number(order.tax_cents), total_cents: Number(order.total_cents), dispute_amount_cents: order.dispute_amount_cents === null ? null : Number(order.dispute_amount_cents) }, items: items.map((item) => ({ ...item, unit_price_cents: Number(item.unit_price_cents) })), fulfillments: fulfillments.map((fulfillment) => ({ ...fulfillment, items: fulfillmentItems.filter((item) => item.fulfillment_id === fulfillment.id) })) };
+    const { effective_method, ...details } = order;
+    return { order: { ...details, payment_method: effective_method,
+      refunded_cents: provider ? Number(provider.refunded_amount_cents) : null, cancelled_at: cancellation?.created_at ?? null, subtotal_cents: Number(order.subtotal_cents), discount_cents: Number(order.discount_cents), shipping_cents: Number(order.shipping_cents), tax_cents: Number(order.tax_cents), total_cents: Number(order.total_cents), dispute_amount_cents: order.dispute_amount_cents === null ? null : Number(order.dispute_amount_cents) }, items: items.map((item) => ({ ...item, unit_price_cents: Number(item.unit_price_cents) })), fulfillments: fulfillments.map((fulfillment) => ({ ...fulfillment, items: fulfillmentItems.filter((item) => item.fulfillment_id === fulfillment.id) })) };
   });
 
   app.post('/stores/:storeId/orders/:orderId/fulfill', { preHandler: requireStore(db, 'orders:write') }, async (req, reply) => {
@@ -114,11 +133,11 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
     const tenant = req.tenant!;
     const { orderId } = z.object({ storeId: z.string().uuid(), orderId: z.string().uuid() }).parse(req.params);
     const result = await db.transaction().execute(async (trx) => {
-      const order = await trx.selectFrom('orders').select(['id', 'payment_method', 'payment_status', 'order_number']).where('id', '=', orderId).where('store_id', '=', tenant.storeId).forUpdate().executeTakeFirst();
+      const order = await trx.selectFrom('orders').select(['id', paymentMethod, 'payment_status', 'order_number', 'status']).where('id', '=', orderId).where('store_id', '=', tenant.storeId).forUpdate().executeTakeFirst();
       if (!order) return { error: 'order_not_found' as const };
       if (!order.payment_method) return { error: 'not_a_manual_payment_order' as const };
       if (order.payment_status === 'paid') return { alreadyPaid: true as const, order };
-      if (order.payment_status !== 'pending') return { error: 'order_payment_status_cannot_be_changed' as const };
+      if (order.status !== 'open' || order.payment_status !== 'pending') return { error: 'order_payment_status_cannot_be_changed' as const };
       const lines = await trx.selectFrom('order_items as oi').innerJoin('product_variants as v', (join) => join.onRef('v.id', '=', 'oi.variant_id').onRef('v.store_id', '=', 'oi.store_id'))
         .innerJoin('products as p', (join) => join.onRef('p.id', '=', 'v.product_id').onRef('p.store_id', '=', 'v.store_id'))
         .select(['oi.variant_id', 'oi.quantity']).where('oi.store_id', '=', tenant.storeId).where('oi.order_id', '=', order.id).where('p.product_type', '=', 'physical').execute();
@@ -153,10 +172,15 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
     const result = await db.transaction().execute(async (trx) => {
       const variants = await trx.selectFrom('product_variants as v')
         .innerJoin('products as p', (join) => join.onRef('p.id', '=', 'v.product_id').onRef('p.store_id', '=', 'v.store_id'))
-        .select(['v.id', 'v.sku', 'v.price_cents', 'p.title as product_title', 'v.title as variant_title'])
+        .select(['v.id', 'v.sku', 'v.price_cents', 'p.product_type', 'p.title as product_title', 'v.title as variant_title'])
         .where('v.store_id', '=', tenant.storeId).where('p.status', '=', 'active')
         .where('v.id', 'in', body.items.map((item) => item.variantId)).execute();
       if (variants.length !== new Set(body.items.map((item) => item.variantId)).size) return null;
+      if (body.paymentStatus === 'paid') {
+        const physical = new Set(variants.filter(row => row.product_type === 'physical').map(row => row.id));
+        const available = await decrementInventory(trx, tenant.storeId, body.items.filter(item => physical.has(item.variantId)));
+        if (!available) return { error: 'insufficient_inventory' as const };
+      }
       const itemRows = body.items.map((item) => {
         const variant = variants.find((row) => row.id === item.variantId)!;
         return { variant_id: variant.id, sku: variant.sku, quantity: item.quantity, unit_price_cents: variant.price_cents, title: variant.variant_title && variant.variant_title !== 'Default Title' ? `${variant.product_title} — ${variant.variant_title}` : variant.product_title };
@@ -178,13 +202,14 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
         store_id: tenant.storeId, order_number: Number(number.rows[0]!.order_number), customer_id: customerId, email,
         currency: variants.length ? (await trx.selectFrom('stores').select('currency').where('id', '=', tenant.storeId).executeTakeFirstOrThrow()).currency : 'USD',
         subtotal_cents: subtotal, discount_cents: 0, shipping_cents: 0, tax_cents: 0, total_cents: subtotal,
-        payment_status: body.paymentStatus, paid_at: body.paymentStatus === 'paid' ? new Date() : null,
+        payment_method: 'Manual', payment_status: body.paymentStatus, paid_at: body.paymentStatus === 'paid' ? new Date() : null,
         fulfilment_status: 'unfulfilled', status: 'open', first_name: body.firstName ?? null, last_name: body.lastName ?? null, phone: body.phone ?? null,
       }).returning(['id', 'order_number']).executeTakeFirstOrThrow();
       await trx.insertInto('order_items').values(itemRows.map((item) => ({ ...item, store_id: tenant.storeId, order_id: order.id }))).execute();
       return { ...order, total_cents: subtotal, currency: variants.length ? (await trx.selectFrom('stores').select('currency').where('id', '=', tenant.storeId).executeTakeFirstOrThrow()).currency : 'USD' };
     });
     if (!result) return reply.code(400).send({ error: 'invalid_order_products' });
+    if ('error' in result) return reply.code(409).send({ error: result.error });
     await audit(db, tenant, 'order.created_manually', 'order', result.id, { orderNumber: result.order_number, totalCents: result.total_cents, paymentStatus: body.paymentStatus });
     return reply.code(201).send({ order: result });
   });
@@ -194,7 +219,7 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
     const q = listQuery.parse(req.query);
     let query = db
       .selectFrom('orders')
-      .select(['id', 'order_number', 'email', 'customer_note', 'payment_method', 'currency', 'total_cents', 'payment_status', 'fulfilment_status', 'status', 'placed_at'])
+      .select(['id', 'order_number', 'email', 'customer_note', paymentMethod, 'currency', 'total_cents', 'payment_status', 'fulfilment_status', 'status', 'placed_at'])
       .where('store_id', '=', storeId)
       .orderBy('placed_at', 'desc')
       .limit(q.limit)

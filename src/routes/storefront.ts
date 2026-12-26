@@ -8,6 +8,7 @@ import { imageUploadSchema, InvalidImageError, MAX_IMAGE_BASE64, processImage } 
 import { audit, requireStore } from '../tenant.js';
 import { installTheme } from './theme-installations.js';
 import { getGoogleStorage } from '../google-storage.js';
+import { mediaRange } from '../media-range.js';
 
 const config = z.object({ headline: z.string().trim().min(1).max(120), description: z.string().max(1000) });
 const announcement = z.object({ text: z.string().trim().max(180), motion: z.enum(['still', 'scroll']) });
@@ -29,6 +30,17 @@ const cartSettings = z.object({
   checkoutButtonStyle: z.enum(['primary', 'outline']),
 }).strict();
 const catalogFilters = z.object({ layout: z.enum(['collapsible','inline','sidebar']), filters: z.array(z.enum(['vendor','type','category','availability','size','color','price'])).max(7), showSort: z.boolean() }).strict();
+// Use the same field validation for standalone settings routes and versioned saves.
+export const editorStorefrontSettings = z.object({
+  design: z.object({
+    theme: z.literal('fashion-snapshop'),
+    layout: z.enum(['editorial-luxe', 'bold-streetwear', 'modern-boutique']),
+  }).strict(),
+  appearance: storefrontAppearance,
+  cartSettings,
+  catalogFilters,
+});
+
 const storefrontSection = z.object({
   id: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
   type: z.enum(['announcement', 'header', 'hero', 'slideshow', 'featured-products', 'collection-grid', 'collection-list', 'fashion-categories', 'rich-text', 'image-text', 'video', 'image-gallery', 'benefits', 'faq', 'testimonials', 'promotional-banner', 'logo-showcase', 'socials', 'footer']),
@@ -57,7 +69,16 @@ function enforceSnapShopBranding(value: unknown, canRemoveBranding: boolean): un
   }
   return result;
 }
+// Only known renderer types can be selected. installTheme also checks publication and purchase.
 const design = z.union([
+  z.object({
+    theme: z.enum(['luxious', 'atelier-beauty', 'techline', 'paperform', 'haven', 'freshmarket']),
+    initialSections: z.array(storefrontSection).max(30).optional(),
+  }).strict(),
+  z.object({
+    theme: z.literal('hyperion'), layout: z.enum(['home-1', 'home-2', 'home-3']),
+    initialSections: z.array(storefrontSection).max(30).optional(),
+  }).strict(),
   z.object({ theme: z.literal('default'), initialSections: z.array(storefrontSection).max(30).optional() }).strict(),
   z.object({ theme: z.literal('fashion-snapshop'), layout: z.enum(['editorial-luxe','bold-streetwear','modern-boutique']), initialSections: z.array(storefrontSection).max(30).optional() }).strict(),
 ]);
@@ -92,9 +113,22 @@ async function removeUnusedStorefrontMedia(db: Db, storeId: string) {
     return !draft.includes(item.id) && !published.includes(item.id);
   });
   if (!unused.length) return;
-  await db.deleteFrom('storefront_media_assets').where('store_id','=',storeId).where('id','in',unused.map((item)=>item.id)).execute();
+  // An asset absent from the active layout may still belong to a private
+  // library, another installed design, or a revision the merchant can restore.
+  const deleted = await sql<{ object_key: string }>`
+    delete from storefront_media_assets a
+    where a.store_id = ${storeId}::uuid and a.status = 'ready'
+      and a.id in (${sql.join(unused.map(item => item.id))})
+      and not exists (select 1 from storefronts s where s.store_id = a.store_id
+        and (strpos(s.draft::text, a.id::text) > 0 or strpos(s.published::text, a.id::text) > 0))
+      and not exists (select 1 from store_theme_editor_configs c where c.store_id = a.store_id
+        and (strpos(c.draft_config::text, a.id::text) > 0 or strpos(c.published_config::text, a.id::text) > 0))
+      and not exists (select 1 from store_theme_editor_revisions r where r.store_id = a.store_id
+        and strpos(r.config::text, a.id::text) > 0)
+    returning object_key`.execute(db);
+  if (!deleted.rows.length) return;
   const google = getGoogleStorage();
-  if (google) await Promise.all(unused.map((item) => google.bucket.file(item.object_key).delete({ ignoreNotFound:true }).catch(() => {})));
+  if (google) await Promise.all(deleted.rows.map((item) => google.bucket.file(item.object_key).delete({ ignoreNotFound:true }).catch(() => {})));
 }
 
 export const storefrontManagementRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db }) => {
@@ -366,17 +400,20 @@ export const storefrontManagementRoutes: FastifyPluginAsync<{ db: Db }> = async 
     });
     return { ok: true };
   });
-  app.post('/stores/:storeId/storefront/publish', { preHandler: requireStore(db, 'themes:manage') }, async (req) => {
+  app.post('/stores/:storeId/storefront/publish', { preHandler: requireStore(db, 'themes:manage') }, async (req, reply) => {
+    const { expectedVersion } = z.object({ expectedVersion: z.number().int().nonnegative().optional() }).strict().parse(req.body ?? {});
     const publishing = await sql<{ enabled: string }>`select value #>> '{}' as enabled from platform_settings where setting_key = 'themes.publishingEnabled'`.execute(db);
     if (publishing.rows[0]?.enabled === 'false') throw Object.assign(new Error('theme_publishing_disabled'), { statusCode: 403 });
     const tenant = req.tenant!;
-    await db.transaction().execute(async (trx) => {
-      await sql`update storefronts set published = draft, published_at = now() where store_id = ${tenant.storeId}::uuid`.execute(trx);
+    const publishedVersion = await db.transaction().execute(async (trx) => {
+      await trx.selectFrom('storefronts').select('store_id').where('store_id', '=', tenant.storeId).forUpdate().executeTakeFirstOrThrow();
       const editorConfig = await sql<{ theme_id: string; draft_config: unknown; version: string }>`select c.theme_id::text, c.draft_config, c.version::text from store_theme_editor_configs c join themes t on t.id=c.theme_id join storefronts f on f.store_id=c.store_id
         where c.store_id=${tenant.storeId}::uuid and (t.slug=case coalesce(f.draft #>> '{design,theme}','origin') when 'default' then 'origin' else coalesce(f.draft #>> '{design,theme}','origin') end
           or (t.slug='origin' and not exists (select 1 from themes active where active.slug=coalesce(f.draft #>> '{design,theme}','origin'))))
         order by (t.slug=coalesce(f.draft #>> '{design,theme}','origin')) desc limit 1 for update of c`.execute(trx);
       const editorDraft = editorConfig.rows[0];
+      if (expectedVersion !== undefined && expectedVersion !== Number(editorDraft?.version ?? 0)) return null;
+      await sql`update storefronts set published = draft, published_at = now() where store_id = ${tenant.storeId}::uuid`.execute(trx);
       if (editorDraft) {
         const nextVersion = Number(editorDraft.version) + 1;
         await trx.updateTable('store_theme_editor_configs').set({ published_config: editorDraft.draft_config, version: nextVersion, published_version: nextVersion, published_at: new Date(), updated_at: new Date() }).where('store_id','=',tenant.storeId).where('theme_id','=',editorDraft.theme_id).execute();
@@ -386,9 +423,11 @@ export const storefrontManagementRoutes: FastifyPluginAsync<{ db: Db }> = async 
         where store_id = ${tenant.storeId}::uuid`.execute(trx);
       await removeUnusedImages(trx, tenant.storeId);
       await audit(trx, tenant, 'storefront.published', 'storefront', tenant.storeId);
+      return editorDraft ? Number(editorDraft.version) + 1 : 0;
     });
+    if (publishedVersion === null) return reply.code(409).send({ error: 'theme_revision_conflict' });
     await removeUnusedStorefrontMedia(db, tenant.storeId);
-    return { ok: true };
+    return { ok: true, version: publishedVersion };
   });
 };
 
@@ -495,11 +534,18 @@ export const publicStorefrontRoutes: FastifyPluginAsync<{ db: Db }> = async (app
   app.get('/public/stores/:slug/media/:assetId', async (req, reply) => {
     const { slug, assetId } = z.object({ slug: z.string().regex(/^[a-z0-9-]{3,63}$/), assetId: z.string().uuid() }).parse(req.params);
     const media = await db.selectFrom('storefront_media_assets as m').innerJoin('stores as s','s.id','m.store_id').innerJoin('storefronts as f','f.store_id','s.id')
-      .select(['m.object_key','m.content_type']).where('s.slug','=',slug).where('s.status','=','active').where('m.id','=',assetId).where('m.usage','=','section').where('m.status','=','ready')
+      .select(['m.object_key','m.content_type','m.size_bytes']).where('s.slug','=',slug).where('s.status','=','active').where('m.id','=',assetId).where('m.usage','in',['section','hero','logo']).where('m.status','=','ready')
       .where(sql<boolean>`f.published is not null and f.published::text like ${`%${assetId}%`}`).executeTakeFirst();
     const google = media ? getGoogleStorage() : null;
     if (!media || !google) return reply.code(404).send({ error: 'not_found' });
-    return reply.type(media.content_type).header('Cache-Control','public, max-age=31536000, immutable').header('X-Content-Type-Options','nosniff').send(google.bucket.file(media.object_key).createReadStream());
+    const size = Number(media.size_bytes);
+    const range = req.headers.range ? mediaRange(req.headers.range, size) : undefined;
+    reply.header('Accept-Ranges', 'bytes');
+    if (range === null) return reply.code(416).header('Content-Range', `bytes */${size}`).send();
+    if (range) reply.code(206).header('Content-Range', `bytes ${range.start}-${range.end}/${size}`);
+    return reply.type(media.content_type).header('Cache-Control','public, max-age=31536000, immutable')
+      .header('Content-Length', range ? range.end - range.start + 1 : size)
+      .header('X-Content-Type-Options','nosniff').send(google.bucket.file(media.object_key).createReadStream(range));
   });
   app.get('/public/stores/:slug/collections/:handle/image', async (req, reply) => {
     const { slug, handle } = z.object({ slug: z.string().regex(/^[a-z0-9-]{3,63}$/), handle: z.string().max(120) }).parse(req.params);

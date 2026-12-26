@@ -38,11 +38,11 @@ export const themeCatalogueRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
     const [categories, features, styles] = await Promise.all([
       db.selectFrom('theme_categories as c').innerJoin('theme_category_assignments as a', 'a.category_slug', 'c.slug')
         .innerJoin('themes as t', 't.id', 'a.theme_id').select(['c.slug', 'c.name'])
-        .where('t.slug','=','fashion-snapshop').where('t.status', 'in', ['preview', 'published']).distinct().orderBy('c.name').execute(),
+        .where('t.status', 'in', ['preview', 'published']).distinct().orderBy('c.name').execute(),
       db.selectFrom('theme_features as f').innerJoin('theme_feature_assignments as a', 'a.feature_slug', 'f.slug')
         .innerJoin('themes as t', 't.id', 'a.theme_id').select(['f.slug', 'f.name'])
-        .where('t.status', 'in', ['preview', 'published']).where('t.slug','=','fashion-snapshop').distinct().orderBy('f.name').execute(),
-      db.selectFrom('themes').select('design_style').where('slug','=','fashion-snapshop').where('status', 'in', ['preview', 'published'])
+        .where('t.status', 'in', ['preview', 'published']).distinct().orderBy('f.name').execute(),
+      db.selectFrom('themes').select('design_style').where('status', 'in', ['preview', 'published'])
         .where('design_style', 'is not', null).distinct().orderBy('design_style').execute(),
     ]);
     return { categories, features, styles: styles.flatMap((row) => row.design_style === null ? [] : [row.design_style]) };
@@ -52,7 +52,7 @@ export const themeCatalogueRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
     const filters = listQuery.parse(req.query);
     let query = db.selectFrom('themes as t')
       .select(['t.id', 't.slug', 't.name', 't.description', 't.price_cents', 't.currency', 't.design_style', 't.published_at', 't.status', 't.preview_image', 't.demo_path'])
-      .where('t.status', 'in', ['preview', 'published']).where('t.slug','=','fashion-snapshop');
+      .where('t.status', 'in', ['preview', 'published']);
     if (filters.q) {
       const search = `%${filters.q.replace(/[%_\\]/g, '\\$&')}%`;
       query = query.where((eb) => eb.or([eb('t.name', 'ilike', search), eb('t.description', 'ilike', search)]));
@@ -96,7 +96,7 @@ export const themeCatalogueRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
     const params = z.object({ slug }).parse(req.params);
     const theme = await db.selectFrom('themes').select([
       'id', 'slug', 'name', 'description', 'price_cents', 'currency', 'design_style', 'developer', 'version', 'published_at', 'updated_at', 'status', 'preview_image', 'demo_path',
-    ]).where('slug', '=', params.slug).where('slug','=','fashion-snapshop').where('status', 'in', ['preview', 'published']).executeTakeFirst();
+    ]).where('slug', '=', params.slug).where('status', 'in', ['preview', 'published']).executeTakeFirst();
     if (!theme) return reply.code(404).send({ error: 'not_found' });
     const [categories, features] = await Promise.all([
       db.selectFrom('theme_category_assignments as a').innerJoin('theme_categories as c', 'c.slug', 'a.category_slug')
@@ -110,7 +110,7 @@ export const themeCatalogueRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
   app.get('/public/themes/by-id/:themeId', async (req, reply) => {
     const { themeId } = z.object({ themeId: z.string().uuid() }).parse(req.params);
     const theme = await db.selectFrom('themes').select(['id','slug','name','description','price_cents','currency','status','version','preview_image'])
-      .where('id','=',themeId).where('slug','=','fashion-snapshop').where('status','in',['preview','published']).executeTakeFirst();
+      .where('id','=',themeId).where('status','in',['preview','published']).executeTakeFirst();
     if (!theme) return reply.code(404).send({ error: 'not_found' });
     return { theme };
   });

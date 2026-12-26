@@ -71,11 +71,17 @@ export const paymentWebhookRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
           await trx.updateTable('stripe_store_payments').set({ status:'failed', updated_at:new Date() }).where('id','=',payment.id).where('status','=','created').execute();
           await trx.updateTable('orders').set({ payment_status:'voided',status:'cancelled' }).where('id','=',payment.order_id).where('store_id','=',payment.store_id).where('payment_status','=','pending').execute();
         });
-      } else if (event.type === 'charge.refunded') {
-        const charge = event.data.object as Stripe.Charge;
+      } else if (['charge.refunded', 'refund.updated', 'refund.failed'].includes(event.type)) {
+        const charge = event.data.object as Stripe.Charge | Stripe.Refund;
         const paymentIntentId = typeof charge.payment_intent === 'string' ? charge.payment_intent : charge.payment_intent?.id;
         if (!event.account || !paymentIntentId) throw new Error('refund_payment_reference_missing');
-        const result = await recordStripeRefund(db,{ paymentIntentId,connectedAccountId:event.account,refundedAmountCents:charge.amount_refunded });
+        let refundedAmountCents = 0;
+        const resolvedIds: string[] = [];
+        for await (const refund of stripe.refunds.list({ payment_intent: paymentIntentId, limit: 100 }, { stripeAccount: event.account })) {
+          if (refund.status === 'succeeded') refundedAmountCents += refund.amount;
+          if (['succeeded', 'failed', 'canceled'].includes(refund.status ?? '')) resolvedIds.push(refund.id);
+        }
+        const result = await recordStripeRefund(db,{ paymentIntentId,connectedAccountId:event.account,refundedAmountCents,resolvedIds });
         if (!result.ok) throw new Error(result.error);
         merchantStoreId=result.storeId;
       } else if (event.type === 'charge.dispute.created' || event.type === 'charge.dispute.updated' || event.type === 'charge.dispute.closed') {
@@ -136,6 +142,7 @@ export const paymentWebhookRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
         merchantStoreId=settled.storeId;
       } else if (event.data.event_type === 'PAYMENT.CAPTURE.REFUNDED') {
         const resource = event.data.resource;
+        if (resource.status !== 'COMPLETED') throw new Error('refund_not_completed');
         const related = resource.supplementary_data && typeof resource.supplementary_data === 'object' ? resource.supplementary_data as Record<string,unknown> : {};
         const ids = related.related_ids && typeof related.related_ids === 'object' ? related.related_ids as Record<string,unknown> : {};
         const amount = resource.amount && typeof resource.amount === 'object' ? resource.amount as Record<string,unknown> : {};

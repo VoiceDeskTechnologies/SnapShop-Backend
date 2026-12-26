@@ -1,0 +1,54 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createTestDb } from './helpers.js';
+
+let t: Awaited<ReturnType<typeof createTestDb>>;
+let owner: string;
+let outsider: string;
+let storeId: string;
+const auth = (id: string) => ({ authorization: `Bearer ${id}` });
+
+beforeAll(async () => {
+  t = await createTestDb();
+  owner = await t.addUser('admin-settings-owner@example.com');
+  outsider = await t.addUser('admin-settings-outsider@example.com');
+  storeId = (await t.app.inject({ method: 'POST', url: '/v1/stores', headers: auth(owner), payload: { name: 'Settings test store' } })).json().id;
+}, 60_000);
+afterAll(async () => { await t.app.close(); await t.db.destroy(); });
+
+describe('shipping administration', () => {
+  it('persists zones and rates, prevents overlapping active countries, and scopes data to the store', async () => {
+    const base = `/v1/stores/${storeId}/shipping`;
+    const zone = await t.app.inject({ method: 'POST', url: `${base}/zones`, headers: auth(owner), payload: { name: 'Jamaica', countryCodes: ['JM'], regions: ['Kingston'], active: true } });
+    expect(zone.statusCode).toBe(201);
+    expect((await t.app.inject({ method: 'POST', url: `${base}/zones`, headers: auth(owner), payload: { name: 'Domestic', countryCodes: ['JM'], regions: [], active: true } })).statusCode).toBe(409);
+    const rate = await t.app.inject({ method: 'POST', url: `${base}/zones/${zone.json().id}/rates`, headers: auth(owner), payload: { name: 'Standard', rateType: 'flat', priceCents: 500, minOrderCents: null, maxOrderCents: null, minWeightGrams: null, maxWeightGrams: null, deliveryEstimate: '2–4 business days', active: true } });
+    expect(rate.statusCode).toBe(201);
+    const savedRate = (await t.app.inject({ method: 'GET', url: base, headers: auth(owner) })).json().zones[0].rates[0] as { name: string; price_cents: number | string };
+    expect({ ...savedRate, price_cents: Number(savedRate.price_cents) }).toMatchObject({ name: 'Standard', price_cents: 500 });
+    expect((await t.app.inject({ method: 'GET', url: base, headers: auth(outsider) })).statusCode).toBe(404);
+  });
+});
+
+describe('navigation menu administration', () => {
+  it('saves nested menu trees, updates primary designation, and rejects unsafe destinations', async () => {
+    const base = `/v1/stores/${storeId}/navigation-menus`;
+    const id = '00000000-0000-4000-8000-000000000001';
+    const child = '00000000-0000-4000-8000-000000000002';
+    const menu = await t.app.inject({ method: 'POST', url: base, headers: auth(owner), payload: { name: 'Main Menu', location: 'main', isPrimary: true, items: [{ id, label: 'Shop', href: '/products', type: 'custom', children: [{ id: child, label: 'New', href: '/collections/new', type: 'collection', children: [] }] }] } });
+    expect(menu.statusCode).toBe(201);
+    expect((await t.app.inject({ method: 'GET', url: base, headers: auth(owner) })).json().items[0].items[0].children).toHaveLength(1);
+    const unsafe = await t.app.inject({ method: 'PUT', url: `${base}/${menu.json().id}`, headers: auth(owner), payload: { name: 'Main Menu', location: 'main', isPrimary: true, items: [{ id, label: 'Bad', href: 'javascript:alert(1)', type: 'external', children: [] }] } });
+    expect(unsafe.statusCode).toBe(400);
+  });
+});
+
+describe('contextual setup checklist', () => {
+  it('persists dismissed optional tasks per store and hides them from the overview', async () => {
+    const path = `/v1/stores/${storeId}/setup-checklist/custom_domain/dismiss`;
+    expect((await t.app.inject({ method: 'POST', url: path, headers: auth(owner) })).statusCode).toBe(200);
+    const overview = await t.app.inject({ method: 'GET', url: `/v1/stores/${storeId}/overview?days=1`, headers: auth(owner) });
+    expect(overview.statusCode).toBe(200);
+    expect(overview.json().setupChecklist.some((item: { key: string }) => item.key === 'custom_domain')).toBe(false);
+    expect((await t.app.inject({ method: 'POST', url: path, headers: auth(outsider) })).statusCode).toBe(404);
+  });
+});

@@ -20,7 +20,7 @@ const manualPaymentMethods = z.array(z.object({
   instructions: z.string().trim().max(1000), enabled: z.boolean(),
 })).max(30).refine((methods) => methods.every((method) => !method.enabled || (method.kind === 'bank_transfer' ? Boolean(method.accountName && method.accountNumber) : Boolean(method.name && method.instructions))), 'Complete active payment method details');
 const configurationValues = z.record(
-  z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
+  z.union([z.literal('manualPaymentMethods'), z.string().regex(/^[a-z][a-z0-9_]{0,63}$/)]),
   z.union([z.string().max(2000), z.boolean(), manualPaymentMethods]),
 ).refine((values) => Object.keys(values).length <= 40, 'Too many settings');
 const contactBody = z.object({
@@ -129,7 +129,10 @@ export const settingsRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db }
       const width = body.values.checkout_logo_width;
       if (width !== undefined && (typeof width !== 'string' || !/^\d{1,3}$/.test(width) || Number(width) < 80 || Number(width) > 320)) return reply.code(400).send({ error: 'invalid_checkout_logo_width' });
     }
-    if (section === 'payments' && Object.hasOwn(body.values, 'manualPaymentMethods')) {
+    if (Object.hasOwn(body.values, 'manualPaymentMethods')) {
+      if (section !== 'payments' || !Array.isArray(body.values.manualPaymentMethods)) {
+        return reply.code(400).send({ error: 'invalid_manual_payment_methods' });
+      }
       const current = await sql<{ settings: Record<string, unknown> }>`select settings from store_configuration where store_id = ${tenant.storeId}::uuid and section = 'payments'`.execute(db);
       const previousMethods = Array.isArray(current.rows[0]?.settings?.manualPaymentMethods) ? current.rows[0]!.settings.manualPaymentMethods as { id: string; enabled: boolean; [key: string]: unknown }[] : [];
       const nextMethods = body.values.manualPaymentMethods as { id: string; enabled: boolean; [key: string]: unknown }[];

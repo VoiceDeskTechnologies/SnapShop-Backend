@@ -1,9 +1,24 @@
 import type { FastifyPluginAsync } from 'fastify';
-import { migrateLegacyStorefrontSnapshot, ThemeConfigurationSchema } from '@snapshop/theme-contract';
+import { commerceSlots, migrateLegacyStorefrontSnapshot, ThemeConfigurationSchema } from '@snapshop/theme-contract';
 import { sql } from 'kysely';
 import { z } from 'zod';
 import type { Db } from '../db/index.js';
+import { editorStorefrontSettings } from './storefront.js';
 import { audit, requireStore } from '../tenant.js';
+
+function draftPatch(config: z.infer<typeof ThemeConfigurationSchema>) {
+  // Older revisions only own section content. Do not reset unrelated settings on restore.
+  const settings = config.settings.editorSettingsVersion === 1
+    ? editorStorefrontSettings.parse(config.settings) : null;
+  if (settings && config.themeId !== settings.design.theme) return null;
+  return {
+    ...settings,
+    sections: config.templates.home?.sections ?? [],
+    pageSections: Object.fromEntries(Object.entries(config.templates)
+      .filter(([key]) => key.startsWith('page:')).map(([key, value]) => [key.slice(5), value.sections])),
+    commerceSections: Object.fromEntries(commerceSlots.map(slot => [slot.key, config.templates[slot.key]?.sections ?? []])),
+  };
+}
 
 const uuid = z.string().uuid();
 const slug = z.string().trim().min(1).max(120).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
@@ -59,16 +74,20 @@ export const themeEditorRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { d
     if (!current) return reply.code(404).send({ error: 'theme_not_installed' });
     if (configuration.data.themeId !== current.row.theme_slug || configuration.data.themeVersion !== current.row.theme_version) return reply.code(409).send({ error: 'theme_configuration_mismatch' });
 
+    const patch = draftPatch(configuration.data);
+    if (!patch) return reply.code(409).send({ error: 'theme_configuration_mismatch' });
     const saved = await db.transaction().execute(async (trx) => {
+      // Lock the parent even for the first revision, when no config row exists yet.
+      await trx.selectFrom('storefronts').select('store_id').where('store_id', '=', tenant.storeId).forUpdate().executeTakeFirstOrThrow();
+      const active = await loadEditorConfig(trx, tenant.storeId);
+      if (active?.row.theme_id !== current.row.theme_id) return { conflict: true as const, version: Number(active?.row.version ?? 0) };
       const locked = await trx.selectFrom('store_theme_editor_configs').select(['version']).where('store_id','=',tenant.storeId).where('theme_id','=',current.row.theme_id).forUpdate().executeTakeFirst();
       const version = Number(locked?.version ?? 0);
       if (version !== body.expectedVersion) return { conflict: true as const, version };
       const nextVersion = version + 1;
       await trx.insertInto('store_theme_editor_configs').values({ store_id: tenant.storeId, theme_id: current.row.theme_id, contract_version: configuration.data.contractVersion, draft_config: configuration.data, published_config: null, version: nextVersion, published_version: null, updated_by: tenant.userId, published_at: null })
         .onConflict((conflict) => conflict.columns(['store_id','theme_id']).doUpdateSet({ contract_version: configuration.data.contractVersion, draft_config: configuration.data, version: nextVersion, updated_by: tenant.userId, updated_at: new Date() })).execute();
-      const homeSections = configuration.data.templates.home?.sections ?? [];
-      const pages = Object.fromEntries(Object.entries(configuration.data.templates).filter(([key]) => key.startsWith('page:')).map(([key, value]) => [key.slice(5), value.sections]));
-      await sql`update storefronts set draft = draft || jsonb_build_object('sections', ${JSON.stringify(homeSections)}::jsonb, 'pageSections', ${JSON.stringify(pages)}::jsonb)
+      await sql`update storefronts set draft = draft || ${JSON.stringify(patch)}::jsonb
         where store_id=${tenant.storeId}::uuid`.execute(trx);
       await trx.insertInto('store_theme_editor_revisions').values({ store_id: tenant.storeId, theme_id: current.row.theme_id, revision_number: nextVersion, config: configuration.data, revision_type: 'draft', description: body.description, created_by: tenant.userId }).execute();
       await audit(trx, tenant, 'theme_editor.draft_saved', 'theme', current.row.theme_id, { version: nextVersion });
@@ -93,12 +112,16 @@ export const themeEditorRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { d
       const revision = await trx.selectFrom('store_theme_editor_revisions').select(['config','revision_number']).where('id','=',revisionId).where('store_id','=',tenant.storeId).where('theme_id','=',loaded.row.theme_id).executeTakeFirst();
       if (!revision) return null;
       const config = ThemeConfigurationSchema.safeParse(revision.config); if (!config.success) return false;
+      await trx.selectFrom('storefronts').select('store_id').where('store_id', '=', tenant.storeId).forUpdate().executeTakeFirstOrThrow();
+      const active = await loadEditorConfig(trx, tenant.storeId);
+      if (active?.row.theme_id !== loaded.row.theme_id) return false;
+      const patch = draftPatch(config.data);
+      if (!patch) return false;
       const current = await trx.selectFrom('store_theme_editor_configs').select('version').where('store_id','=',tenant.storeId).where('theme_id','=',loaded.row.theme_id).forUpdate().executeTakeFirst();
       const nextVersion = Number(current?.version ?? 0) + 1;
       await trx.updateTable('store_theme_editor_configs').set({ draft_config: config.data, version: nextVersion, updated_by: tenant.userId, updated_at: new Date() }).where('store_id','=',tenant.storeId).where('theme_id','=',loaded.row.theme_id).execute();
-      const homeSections = config.data.templates.home?.sections ?? [];
-      const pages = Object.fromEntries(Object.entries(config.data.templates).filter(([key]) => key.startsWith('page:')).map(([key, value]) => [key.slice(5), value.sections]));
-      await sql`update storefronts set draft = draft || jsonb_build_object('sections', ${JSON.stringify(homeSections)}::jsonb, 'pageSections', ${JSON.stringify(pages)}::jsonb) where store_id=${tenant.storeId}::uuid`.execute(trx);
+      await sql`update storefronts set draft = draft || ${JSON.stringify(patch)}::jsonb
+        where store_id=${tenant.storeId}::uuid`.execute(trx);
       await trx.insertInto('store_theme_editor_revisions').values({ store_id: tenant.storeId, theme_id: loaded.row.theme_id, revision_number: nextVersion, config: config.data, revision_type: 'restored', description: `Restored revision ${revision.revision_number}`, created_by: tenant.userId }).execute();
       await audit(trx, tenant, 'theme_editor.revision_restored', 'theme', loaded.row.theme_id, { revisionId, restoredFrom: Number(revision.revision_number), version: nextVersion });
       return nextVersion;

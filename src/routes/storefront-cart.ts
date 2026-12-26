@@ -40,7 +40,9 @@ export const storefrontCartRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
     const { slug } = z.object({ slug: z.string().max(100) }).parse(req.params);
     const session = sessionId(req.headers['x-snapshop-cart-session']);
     if (!session) return reply.code(400).send({ error: 'cart_session_required' });
-    const items = cartItems.parse(req.body);
+    const items = Array.isArray(req.body)
+      ? cartItems.parse(req.body)
+      : z.object({ items: cartItems }).strict().parse(req.body).items;
     const store = await db.selectFrom('stores').select(['id']).where('slug', '=', slug).where('status', '=', 'active').executeTakeFirst();
     if (!store || !(await canStoreOperate(db, store.id))) return reply.code(404).send({ error: 'store_unavailable' });
 

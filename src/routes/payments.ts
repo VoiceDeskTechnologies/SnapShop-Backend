@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyPluginAsync } from 'fastify';
 import { sql } from 'kysely';
 import { z } from 'zod';
@@ -23,7 +23,7 @@ const addressSchema = z.object({
 });
 const cartSchema = z.array(z.object({ variantId: z.string().uuid().optional(), productHandle: z.string().trim().min(1).max(120).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional(), quantity: z.number().int().min(1).max(99) }).refine((item) => Boolean(item.variantId) !== Boolean(item.productHandle), 'Provide one variant or product handle.')).min(1).max(50);
 const checkoutInput = z.object({ items: cartSchema, address: addressSchema, shippingRateId: z.string().uuid().nullable().optional(), discountCode: z.string().trim().max(40).optional().default(''), orderNote: z.string().trim().max(2000).optional().default(''), termsAccepted: z.boolean().optional().default(false) });
-const manualOrderInput = checkoutInput.extend({ manualMethodId: z.string().uuid() });
+const manualOrderInput = checkoutInput.extend({ manualMethodId: z.string().uuid(), checkoutAttemptId: z.string().uuid().optional() });
 type CheckoutInput = z.infer<typeof checkoutInput>;
 type CheckoutLine = { variantId: string; productType: string; title: string; variantTitle: string; sku: string | null; quantity: number; unitPriceCents: number; weightGrams: number; available: number };
 type Address = z.infer<typeof addressSchema>;
@@ -196,6 +196,7 @@ export const publicPaymentRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
     const body = manualOrderInput.parse(req.body);
     const quote = await calculateQuote(db, slug, body);
     if ('error' in quote) return reply.code(quote.error === 'store_unavailable' ? 404 : 400).send({ error: quote.error });
+    if (quote.physical && !quote.selectedRate) return reply.code(400).send({ error: 'shipping_rate_required' });
     if (quote.preferences.termsAcceptance && !body.termsAccepted) return reply.code(400).send({ error: 'terms_required' });
     const settingsRow = await db.selectFrom('store_configuration').select('settings').where('store_id', '=', quote.store.id).where('section', '=', 'payments').executeTakeFirst();
     const values = settingsRow?.settings && typeof settingsRow.settings === 'object' ? settingsRow.settings as Record<string, unknown> : {};
@@ -205,6 +206,22 @@ export const publicPaymentRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
     const orderId = randomUUID();
     try {
       const created = await db.transaction().execute(async (trx) => {
+        const attempt = body.checkoutAttemptId;
+        const fingerprint = attempt ? createHash('sha256').update(JSON.stringify(body)).digest('hex') : null;
+        if (attempt) {
+          // Serialize simultaneous retries before allocating a customer or order number.
+          await sql`select pg_advisory_xact_lock(hashtextextended(${quote.store.id + ':' + attempt}, 0))`.execute(trx);
+          const previous = await sql<{ id: string; order_number: number; payment_details: Record<string, unknown> }>`
+            select id, order_number, payment_details from orders
+            where store_id = ${quote.store.id}::uuid and payment_details->>'checkoutAttemptId' = ${attempt}
+            limit 1`.execute(trx);
+          const row = previous.rows[0];
+          if (row) {
+            const { checkoutAttemptId, requestFingerprint, ...methodDetails } = row.payment_details;
+            if (requestFingerprint !== fingerprint) return null;
+            return { orderId: row.id, orderNumber: Number(row.order_number), methodDetails, replay: true };
+          }
+        }
         const number = await sql<{ order_number: number }>`select app.next_order_number(${quote.store.id}::uuid) as order_number`.execute(trx);
         const marketingConsent = quote.preferences.marketingConsent && body.address.marketingConsent;
         const customer = await sql<{ id: string }>`insert into customers (store_id,email,first_name,last_name,phone,accepts_marketing)
@@ -216,13 +233,14 @@ export const publicPaymentRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
           routingCode: String(selected.routingCode ?? ''), instructions: String(selected.instructions ?? ''), currency: quote.currency };
         await trx.insertInto('orders').values({ id: orderId, store_id: quote.store.id, order_number: Number(number.rows[0]!.order_number), customer_id: customer.rows[0]!.id, email: body.address.email.toLowerCase(), currency: quote.currency,
           subtotal_cents: quote.subtotalCents, discount_cents: quote.discountCents, shipping_cents: quote.shippingCents, tax_cents: quote.taxCents, total_cents: quote.totalCents,
-          payment_status: 'pending', payment_method: String(selected.name), payment_details: methodDetails, fulfilment_status: 'unfulfilled', status: 'open', first_name: body.address.firstName, last_name: body.address.lastName || null, phone: body.address.phone || null,
+          payment_status: 'pending', payment_method: String(selected.name), payment_details: attempt ? { ...methodDetails, checkoutAttemptId: attempt, requestFingerprint: fingerprint } : methodDetails, fulfilment_status: 'unfulfilled', status: 'open', first_name: body.address.firstName, last_name: body.address.lastName || null, phone: body.address.phone || null,
         shipping_address: quote.requiresShippingAddress ? { address1: body.address.address1, address2: body.address.address2, ...(quote.preferences.companyField && body.address.company ? { company: body.address.company } : {}), city: body.address.city, region: body.address.region, county: body.address.county, postalCode: body.address.postalCode, countryCode: body.address.countryCode || quote.store.country?.trim().toUpperCase() || 'US', selectedRateName: quote.selectedRate?.name ?? null } : null,
           customer_note: quote.preferences.orderNotes ? body.orderNote || null : null, terms_accepted_at: quote.preferences.termsAcceptance && body.termsAccepted ? new Date() : null, discount_code: quote.discountCode }).execute();
         await trx.insertInto('order_items').values(toOrderItems(quote.lines).map((line) => ({ ...line, store_id: quote.store.id, order_id: orderId }))).execute();
-        return { orderNumber: Number(number.rows[0]!.order_number), methodDetails };
+        return { orderId, orderNumber: Number(number.rows[0]!.order_number), methodDetails, replay: false };
       });
-      return reply.code(201).send({ ok: true, orderId, orderNumber: created.orderNumber, paymentMethod: created.methodDetails });
+      if (!created) return reply.code(409).send({ error: 'checkout_attempt_conflict' });
+      return reply.code(created.replay ? 200 : 201).send({ ok: true, orderId: created.orderId, orderNumber: created.orderNumber, paymentMethod: created.methodDetails });
     } catch (error) { req.log.error({ err: error }, 'Unable to create manual payment order'); return reply.code(500).send({ error: 'order_record_failed' }); }
   });
 
@@ -288,6 +306,7 @@ export const publicPaymentRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
     const body = checkoutInput.parse(req.body);
     const quote = await calculateQuote(db, slug, body);
     if ('error' in quote) return reply.code(quote.error === 'store_unavailable' ? 404 : 400).send({ error: quote.error });
+    if (quote.physical && !quote.selectedRate) return reply.code(400).send({ error: 'shipping_rate_required' });
     if (quote.preferences.termsAcceptance && !body.termsAccepted) return reply.code(400).send({ error: 'terms_required' });
     const account = await db.selectFrom('store_stripe_accounts').select(['account_id','enabled_for_checkout','charges_enabled','details_submitted']).where('store_id', '=', quote.store.id).executeTakeFirst();
     if (!account?.enabled_for_checkout || !account.charges_enabled || !account.details_submitted) return reply.code(409).send({ error: 'stripe_unavailable' });
@@ -365,6 +384,7 @@ export const publicPaymentRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
     const body = checkoutInput.parse(req.body);
     const quote = await calculateQuote(db, slug, body);
     if ('error' in quote) return reply.code(quote.error === 'store_unavailable' ? 404 : 400).send({ error: quote.error });
+    if (quote.physical && !quote.selectedRate) return reply.code(400).send({ error: 'shipping_rate_required' });
     if (quote.preferences.termsAcceptance && !body.termsAccepted) return reply.code(400).send({ error: 'terms_required' });
     if (quote.totalCents <= 0) return reply.code(400).send({ error: 'invalid_order_total' });
     const storefrontPayPal = await sql<{ enabled: boolean }>`select coalesce((published #>> '{cartSettings,showPayPalCheckout}')::boolean, false) as enabled from storefronts where store_id = ${quote.store.id}::uuid`.execute(db).then((result) => result.rows[0]);
@@ -578,8 +598,9 @@ export const storePaymentRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { 
     const amountCents = body.amountCents ?? Number(order.total_cents);
     if (!Number.isSafeInteger(amountCents) || amountCents <= 0 || amountCents > Number(order.total_cents)) return reply.code(400).send({ error:'refund_amount_invalid' });
     const result = await db.transaction().execute(async (trx) => {
-      const locked = await trx.selectFrom('orders').select(['id','payment_status','payment_method','total_cents']).where('id','=',order.id).where('store_id','=',tenant.storeId).forUpdate().executeTakeFirst();
+      const locked = await trx.selectFrom('orders').select(['id','payment_status','payment_method','total_cents',sql<boolean>`payment_details->>'pendingRefundId' is not null`.as('refund_pending'),sql<string | null>`payment_details->>'lastRefundRequest'`.as('last_request')]).where('id','=',order.id).where('store_id','=',tenant.storeId).forUpdate().executeTakeFirst();
       if (!locked || !['paid','partially_refunded'].includes(locked.payment_status)) return { error:'order_not_refundable' as const };
+      if (locked.refund_pending) return { error:'refund_pending' as const };
       const prior = locked.payment_method === 'stripe'
         ? await trx.selectFrom('stripe_store_payments').select(['id','payment_intent_id','amount_cents','refunded_amount_cents']).where('store_id','=',tenant.storeId).where('order_id','=',order.id).executeTakeFirst()
         : locked.payment_method === 'paypal'
@@ -589,6 +610,12 @@ export const storePaymentRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { 
       const remaining = Number(prior.amount_cents) - Number(prior.refunded_amount_cents);
       if (amountCents > remaining) return { error:'refund_amount_exceeds_remaining' as const };
       const targetRefunded = Number(prior.refunded_amount_cents) + amountCents;
+      async function pending(refundId: string) {
+        await trx.updateTable('orders').set({
+          payment_details: sql`coalesce(payment_details, '{}'::jsonb) || jsonb_build_object('pendingRefundId', ${refundId}::text, 'lastRefundRequest', ${refundId}::text)`,
+        }).where('store_id','=',tenant.storeId).where('id','=',orderId).execute();
+        return { status: 'pending' as const, refundId };
+      }
       let refundId:string;
       if (locked.payment_method === 'stripe') {
         if (!stripe) return { error:'stripe_not_configured' as const };
@@ -596,8 +623,9 @@ export const storePaymentRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { 
         if (!account) return { error:'stripe_account_not_connected' as const };
         const payment = prior as { payment_intent_id:string };
         try {
-          const refund = await stripe.refunds.create({ payment_intent:payment.payment_intent_id, amount:amountCents, reason:'requested_by_customer', metadata:{ snapshop_order_id:order.id, note:body.reason ?? '' } }, { stripeAccount:account.account_id,idempotencyKey:`snapshop-refund-${order.id}-${targetRefunded}` });
-          if (refund.status !== 'succeeded' && refund.status !== 'pending') return { error:'refund_not_accepted' as const };
+          const refund = await stripe.refunds.create({ payment_intent:payment.payment_intent_id, amount:amountCents, reason:'requested_by_customer', metadata:{ snapshop_order_id:order.id, note:body.reason ?? '' } }, { stripeAccount:account.account_id,idempotencyKey:`snapshop-refund-${order.id}-${targetRefunded}-${locked.last_request ?? 'initial'}` });
+          if (refund.status === 'pending' && refund.id) return pending(refund.id);
+          if (refund.status !== 'succeeded' || !refund.id) return { error:'refund_not_accepted' as const };
           refundId = refund.id;
         } catch (error) { req.log.error({ err:error,orderId },'Stripe refund request failed'); return { error:'stripe_refund_failed' as const }; }
         await trx.updateTable('stripe_store_payments').set({ refunded_amount_cents:sql`${targetRefunded}`,status:targetRefunded>=Number(prior.amount_cents)?'refunded':'partially_refunded',updated_at:new Date() }).where('id','=',prior.id).execute();
@@ -608,6 +636,7 @@ export const storePaymentRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { 
         if (!payment.paypal_capture_id || !payment.paypal_merchant_id) return { error:'paypal_capture_missing' as const };
         try {
           const refund = await payPalRequest<{ id:string; status:string }>(config,`/v2/payments/captures/${encodeURIComponent(payment.paypal_capture_id)}/refund`,{ method:'POST',merchantId:payment.paypal_merchant_id,requestId:`snapshop-refund-${order.id}-${targetRefunded}`,body:{ amount:{ value:(amountCents/100).toFixed(2),currency_code:order.currency.trim().toUpperCase() }, ...(body.reason?{ note_to_payer:body.reason.slice(0,255) }:{}) } });
+          if (refund.status === 'PENDING' && refund.id) return pending(refund.id);
           if (refund.status !== 'COMPLETED' || !refund.id) return { error:'refund_not_completed' as const };
           refundId = refund.id;
           await trx.insertInto('payment_provider_refunds').values({ provider:'paypal',refund_id:refund.id,store_id:tenant.storeId,order_id:order.id,amount_cents:amountCents,currency:order.currency.trim().toUpperCase() }).onConflict((oc)=>oc.columns(['provider','refund_id']).doNothing()).execute();
@@ -618,8 +647,8 @@ export const storePaymentRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { 
       await trx.updateTable('orders').set({ payment_status:status }).where('id','=',order.id).where('store_id','=',tenant.storeId).execute();
       return { status, refundedAmountCents:targetRefunded, refundId };
     });
-    if ('error' in result && typeof result.error === 'string') return reply.code(result.error === 'order_not_refundable' ? 409 : result.error.includes('not_found') ? 404 : 400).send({ error:result.error });
-    await audit(db,tenant,'order.refund_issued','order',order.id,{ orderNumber:order.order_number,amountCents,refundId:result.refundId,status:result.status,reason:body.reason });
+    if ('error' in result && typeof result.error === 'string') return reply.code(['order_not_refundable','refund_pending'].includes(result.error) ? 409 : result.error.includes('not_found') ? 404 : 400).send({ error:result.error });
+    await audit(db,tenant,result.status === 'pending' ? 'order.refund_pending' : 'order.refund_issued','order',order.id,{ orderNumber:order.order_number,amountCents,refundId:result.refundId,status:result.status,reason:body.reason });
     return { ok:true,...result };
   });
 
