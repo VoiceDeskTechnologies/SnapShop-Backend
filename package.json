@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "imports": {
+    "#theme-contract": "./packages/theme-contract/src/index.js"
+  },
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc -p tsconfig.build.json",
@@ -11,7 +14,6 @@
     "test": "vitest run --exclude \"dist/**\""
   },
   "dependencies": {
-    "@snapshop/theme-contract": "file:packages/theme-contract",
     "@fastify/cors": "^11.4.3",
     "@fastify/helmet": "^13.2.0",
     "@fastify/rate-limit": "^11.3.0",

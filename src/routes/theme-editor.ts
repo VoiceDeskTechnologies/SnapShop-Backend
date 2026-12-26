@@ -1,5 +1,5 @@
 import type { FastifyPluginAsync } from 'fastify';
-import { commerceSlots, migrateLegacyStorefrontSnapshot, ThemeConfigurationSchema } from '@snapshop/theme-contract';
+import { commerceSlots, migrateLegacyStorefrontSnapshot, ThemeConfigurationSchema } from '#theme-contract';
 import { sql } from 'kysely';
 import { z } from 'zod';
 import type { Db } from '../db/index.js';

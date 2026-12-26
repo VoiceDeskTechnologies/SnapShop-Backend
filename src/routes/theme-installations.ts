@@ -3,7 +3,7 @@ import { sql } from 'kysely';
 import { z } from 'zod';
 import type { Db } from '../db/index.js';
 import { audit, requireStore, type Tenant } from '../tenant.js';
-import { ThemeConfigurationSchema } from '@snapshop/theme-contract';
+import { ThemeConfigurationSchema } from '#theme-contract';
 
 const slug = z.string().max(120).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
 const installationDefaults = z.object({
