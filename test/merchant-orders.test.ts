@@ -54,6 +54,8 @@ it('tracks manual orders from creation to payment, split shipment and cancellati
     expect((await t.app.inject({ method: 'GET', headers, url: legacyUrl })).json().order.cancelled_at).toBeTruthy();
     expect(await stock()).toBe(1);
     expect((await t.app.inject({ method: 'GET', headers, url: base + '/orders' })).json().total).toBe(3);
+    const report = await t.app.inject({ method: 'GET', headers, url: base + '/orders/payment-review' });
+    expect(report.json()).toMatchObject({ checked: 0, flagged: 0, totals: [], items: [] });
   } finally {
     await t.app.close();
     await t.db.destroy();

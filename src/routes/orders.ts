@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { Db } from '../db/index.js';
 import { audit, requireStore } from '../tenant.js';
 import { decrementInventory } from '../inventory.js';
+import { paymentReview } from '../payments/review.js';
 import { sendOrderEmail, type OrderEmailKey } from '../order-email.js';
 
 // Earlier dashboard orders only recorded their origin in the audit log.
@@ -38,6 +39,11 @@ const fulfillBody = z.object({
 }).refine((value) => new Set(value.items.map((item) => item.orderItemId)).size === value.items.length, 'duplicate_order_item');
 
 export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionKey?: string }> = async (app, { db, appCredentialsEncryptionKey }) => {
+  app.get('/stores/:storeId/orders/payment-review', { preHandler: requireStore(db, 'orders:read') }, async (req, reply) => {
+    const { offset, limit } = listQuery.pick({ offset: true, limit: true }).parse(req.query);
+    reply.header('Cache-Control', 'private, no-store');
+    return paymentReview(db, req.tenant!.storeId, offset, limit);
+  });
   app.post('/stores/:storeId/orders/:orderId/cancel', { preHandler: requireStore(db, 'orders:write') }, async (req, reply) => {
     const tenant = req.tenant!;
     const { orderId } = z.object({ storeId: z.string().uuid(), orderId: z.string().uuid() }).parse(req.params);
