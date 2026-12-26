@@ -32,7 +32,8 @@ export const paymentWebhookRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
   app.post('/webhooks/stripe', async (req, reply) => {
     const secret = process.env.STRIPE_WEBHOOK_SECRET?.trim();
     const signature = req.headers['stripe-signature'];
-    if (!secret || typeof signature !== 'string') return reply.code(503).send({ error:'stripe_webhook_not_configured' });
+    if (!secret) return reply.code(503).send({ error:'stripe_webhook_not_configured' });
+    if (typeof signature !== 'string' || !signature.trim()) return reply.code(400).send({ error:'missing_signature_headers' });
     const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
     if (!stripe || !req.rawBody) return reply.code(503).send({ error:'stripe_webhook_not_configured' });
     let event: Stripe.Event;
@@ -65,10 +66,19 @@ export const paymentWebhookRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
         merchantStoreId=settled.storeId;
       } else if (event.type === 'payment_intent.payment_failed' || event.type === 'payment_intent.canceled') {
         const intent = event.data.object as Stripe.PaymentIntent;
-        const payment = await db.selectFrom('stripe_store_payments').select(['id','order_id','store_id']).where('payment_intent_id','=',intent.id).executeTakeFirst();
-        merchantStoreId=payment?.store_id;
-        if (payment) await db.transaction().execute(async (trx) => {
-          await trx.updateTable('stripe_store_payments').set({ status:'failed', updated_at:new Date() }).where('id','=',payment.id).where('status','=','created').execute();
+        if (!event.account) throw new Error('connected_account_missing');
+        const payment = await db.selectFrom('stripe_store_payments as p')
+          .innerJoin('store_stripe_accounts as a', 'a.store_id', 'p.store_id')
+          .select(['p.id','p.order_id','p.store_id']).where('p.payment_intent_id','=',intent.id)
+          .where('a.account_id','=',event.account).executeTakeFirst();
+        if (!payment) throw new Error('payment_not_found');
+        merchantStoreId = payment.store_id;
+        // A declined attempt can be retried on the same intent. Only cancellation is terminal.
+        if (event.type === 'payment_intent.canceled') await db.transaction().execute(async (trx) => {
+          const changed = await trx.updateTable('stripe_store_payments').set({ status:'failed', updated_at:new Date() })
+            .where('id','=',payment.id).where('store_id','=',payment.store_id)
+            .where('status','in',['created','failed']).returning('id').executeTakeFirst();
+          if (!changed) return;
           await trx.updateTable('orders').set({ payment_status:'voided',status:'cancelled' }).where('id','=',payment.order_id).where('store_id','=',payment.store_id).where('payment_status','=','pending').execute();
         });
       } else if (['charge.refunded', 'refund.updated', 'refund.failed'].includes(event.type)) {
@@ -113,9 +123,11 @@ export const paymentWebhookRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
     const verification = {
       auth_algo:h['paypal-auth-algo'], cert_url:h['paypal-cert-url'], transmission_id:h['paypal-transmission-id'],
       transmission_sig:h['paypal-transmission-sig'], transmission_time:h['paypal-transmission-time'], webhook_id:webhookId,
-      webhook_event:event.data,
+      webhook_event:req.body,
     };
-    if (Object.values(verification).some((value) => typeof value !== 'string' && value !== event.data)) return reply.code(400).send({ error:'missing_signature_headers' });
+    if (Object.entries(verification).some(([key,value]) => key !== 'webhook_event' && (typeof value !== 'string' || !value.trim()))) {
+      return reply.code(400).send({ error:'missing_signature_headers' });
+    }
     try {
       const result = await payPalRequest<{ verification_status?:string }>(config,'/v1/notifications/verify-webhook-signature',{ method:'POST', body:verification });
       if (result.verification_status !== 'SUCCESS') return reply.code(400).send({ error:'invalid_signature' });
@@ -129,6 +141,7 @@ export const paymentWebhookRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
     try {
       if (event.data.event_type === 'PAYMENT.CAPTURE.COMPLETED') {
         const resource = event.data.resource;
+        if (resource.status !== 'COMPLETED') throw new Error('capture_not_completed');
         const related = resource.supplementary_data && typeof resource.supplementary_data === 'object' ? resource.supplementary_data as Record<string,unknown> : {};
         const ids = related.related_ids && typeof related.related_ids === 'object' ? related.related_ids as Record<string,unknown> : {};
         const amount = resource.amount && typeof resource.amount === 'object' ? resource.amount as Record<string,unknown> : {};
@@ -137,6 +150,12 @@ export const paymentWebhookRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
         const currency = typeof amount.currency_code === 'string' ? amount.currency_code : '';
         const amountCents = typeof amount.value === 'string' ? Math.round(Number(amount.value) * 100) : NaN;
         if (!captureId || !orderId || !currency || !Number.isSafeInteger(amountCents)) throw new Error('capture_details_missing');
+        const payee = resource.payee && typeof resource.payee === 'object' ? resource.payee as Record<string,unknown> : {};
+        if (typeof payee.merchant_id === 'string') {
+          const transaction = await db.selectFrom('paypal_transactions').select('paypal_merchant_id')
+            .where('paypal_order_id','=',orderId).where('purpose','=','store_order').executeTakeFirst();
+          if (transaction?.paypal_merchant_id !== payee.merchant_id) throw new Error('merchant_account_mismatch');
+        }
         const settled = await settlePayPalOrder(db,{ paypalOrderId:orderId, captureId, amountCents, currency });
         if (!settled.ok) throw new Error(settled.error);
         merchantStoreId=settled.storeId;

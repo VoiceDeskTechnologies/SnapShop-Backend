@@ -30,6 +30,9 @@ export async function settleStripePayment(db: Db, input: {
     const current = await trx.selectFrom('stripe_store_payments').select('status').where('id', '=', payment.id).forUpdate().executeTakeFirst();
     if (!current) return { ok: false as const, error: 'payment_not_found' };
     if (['succeeded','partially_refunded','refunded'].includes(current.status)) return { ok: true as const, alreadyCompleted: true, inventoryWarning: false };
+    const locked = await trx.selectFrom('orders').select(['status','payment_status'])
+      .where('store_id','=',payment.store_id).where('id','=',payment.order_id).forUpdate().executeTakeFirst();
+    if (locked?.status !== 'open' || locked.payment_status !== 'pending') return { ok: false as const, error: 'order_not_pending' };
     const lines = inventoryLines(payment.metadata.inventoryLines);
     const inventoryWarning = payment.metadata.inventoryReservation !== 'at_order' && lines.length > 0
       ? !await decrementInventory(trx, payment.store_id, lines) : false;
@@ -55,6 +58,9 @@ export async function settlePayPalOrder(db: Db, input: {
     const current = await trx.selectFrom('paypal_transactions').select('status').where('id', '=', transaction.id).forUpdate().executeTakeFirst();
     if (!current) return { ok: false as const, error: 'payment_order_not_found' };
     if (['captured','partially_refunded','refunded'].includes(current.status)) return { ok: true as const, alreadyCompleted: true, inventoryWarning: false };
+    const locked = await trx.selectFrom('orders').select(['status','payment_status'])
+      .where('store_id','=',transaction.store_id!).where('id','=',transaction.order_id!).forUpdate().executeTakeFirst();
+    if (locked?.status !== 'open' || locked.payment_status !== 'pending') return { ok: false as const, error: 'order_not_pending' };
     const lines = inventoryLines(transaction.metadata.inventoryLines);
     const inventoryWarning = transaction.metadata.inventoryReservation !== 'at_order' && lines.length > 0
       ? !await decrementInventory(trx, transaction.store_id!, lines) : false;
