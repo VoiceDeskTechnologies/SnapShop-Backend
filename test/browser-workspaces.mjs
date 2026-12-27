@@ -137,7 +137,7 @@ try {
         }
         if(/application error|couldn.t load|could not be loaded|unexpected error|404:|this page could not be found/i.test(body))row.issues.push(body.slice(-150));
         await checkMenus(page, key);
-        for(const width of [320,390,768,1024,1440]){
+        for(const width of [320,360,390,768,1024,1280,1440]){
           await page.setViewportSize({width,height:840});
           await page.waitForTimeout(55);
           const defects=await page.evaluate(()=>{
@@ -155,12 +155,42 @@ try {
               notes.push(e.tagName+' '+(e.innerText||e.className).slice(0,28).replaceAll('\n',' ')+' '+Math.round(r.right)+'/'+e.scrollWidth);
               if(notes.length>=3)break;
             }
+            for(const bar of document.querySelectorAll('.snap-filters')){
+              const controls=[...bar.children].filter(el=>el.getBoundingClientRect().width>0);
+              for(const [index,control] of controls.entries()){
+                const box=control.getBoundingClientRect();
+                if(control.matches('.snap-query') && box.width<Math.min(185,bar.clientWidth-32)) notes.push('collapsed search field');
+                if(control.matches('button') && (box.height>50 || box.width>180 || control.scrollWidth>control.clientWidth+1)) notes.push('filter action sizing');
+                if(box.left<0 || box.right>w+1 || control.scrollWidth>control.clientWidth+2) notes.push('filter overflow');
+                for(const other of controls.slice(index+1)){
+                  const b=other.getBoundingClientRect();
+                  if(Math.min(box.bottom,b.bottom)>Math.max(box.top,b.top)+1 && Math.min(box.right,b.right)>Math.max(box.left,b.left)+1) notes.push('overlapping filters');
+                }
+                for(const icon of control.querySelectorAll('svg')){
+                  const field=control.querySelector('input:not([type=hidden]),select');
+                  if(!field)continue;
+                  const edge=field.getBoundingClientRect().left+parseFloat(getComputedStyle(field).paddingLeft);
+                  if(icon.getBoundingClientRect().right+3>edge) notes.push('icon overlapping field text');
+                }
+              }
+            }
             return notes;
           });
           if(defects.length)row.issues.push([width,...defects]);
           if(width===320 && (defects.length||process.env.CAPTURE))await page.screenshot({path:join(output,key.slice(1).replaceAll('/','-')+'.png')});
         }
         await page.setViewportSize({width:320,height:780});
+        if (['/products','/orders','/customers','/help-support'].includes(key)) {
+          if (key === '/help-support') await page.goto(origin + '/help');
+          const form = main.locator('form.snap-filters').first();
+          const query = form.locator('input[name=q]');
+          await query.fill('sample');
+          if (key === '/products') await form.locator('select[name=status]').selectOption('active');
+          await form.getByRole('button', { name: key === '/products' ? 'Filter' : 'Search', exact:true }).tap();
+          await page.waitForURL(url => url.searchParams.get('q') === 'sample');
+          assert.equal(await query.inputValue(), 'sample');
+          if (key === '/products') assert.equal(new URL(page.url()).searchParams.get('status'), 'active');
+        }
         if(key==='/admin/merchants'){
           await main.locator('input[name=q]').fill('no-results');
           await main.getByRole('button',{name:'Search',exact:true}).click();

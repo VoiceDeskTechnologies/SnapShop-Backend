@@ -22,6 +22,9 @@ for (const {key, heading, issues, saved} of results) {
   if (key === '/online-store/editor') detail = 'Full-screen preview and heading contrast without a hero image';
   if (key === '/analytics/live-view') detail += ', pause and resume';
   if (key === '/admin/merchants') detail += ', filter, empty result and merchant details';
+  if (key === '/products') detail += ', product search with a status filter';
+  if (key === '/orders' || key === '/customers') detail += ', mobile search submission';
+  if (key === '/help-support') detail += ', mobile Help Center search';
   if (key === '/apps/installed') detail += ', more actions and app settings';
   if (key.endsWith('paypal/callback')) detail += ', denied consent redirect';
   if (key.startsWith('/dashboard/apps') || ['/settings/staff','/settings/locations','/settings/plan','/settings/navigation','/admin/support/[ticketId]'].includes(key)) detail += ', redirect';
@@ -48,7 +51,7 @@ article p{font-size:14px;color:#595450}summary{padding:12px 0;cursor:pointer;bor
 img{display:block;width:100%;max-width:320px;height:auto;margin:auto;border-radius:8px}
 </style>
 <header><b>snapshop.</b><h1>${passed} of ${results.length} browser checks passed</h1>
-<p>58 merchant and 18 admin page files. Eight settings URLs share one template. The unknown module checks the missing-page response. The other cases cover widths of 320, 390, 768, 1024 and 1440 pixels.</p>
+<p>58 merchant and 18 admin page files. Eight settings URLs share one template. The unknown module checks the missing-page response. The other cases cover widths of 320, 360, 390, 768, 1024, 1280 and 1440 pixels.</p>
 <p>Local Chrome with sample data, Fastify and in-memory Postgres. The identity service was simulated. Each preview shows the first 840 pixels at phone width. The checks cover selected interactions and exclude real payments, physical devices and live sign-in.</p></header>
 <nav><input type="search" aria-label="Find pages" placeholder="Find a page or path"><select aria-label="Workspace"><option value="">Both workspaces</option><option value="merchant">Merchant</option><option value="admin">Administration</option></select><output aria-live="polite"></output></nav>
 <main>${cards.join('')}</main>
