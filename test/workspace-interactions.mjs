@@ -12,6 +12,32 @@ async function checkControls(container) {
   assert.deepEqual(clipped, [], 'Clipped controls: ' + clipped.join(', '));
 }
 
+export async function checkLanding(context, origin) {
+  const page = await context.newPage();
+  page.setDefaultTimeout(8000);
+  const cookies = await context.cookies();
+  try {
+    await context.clearCookies();
+    await page.setViewportSize({ width: 1280, height: 720 });
+    let pricingRequests = 0;
+    page.on('request', request => {
+      if (new URL(request.url()).pathname === '/api/public/plans') pricingRequests++;
+    });
+    await page.goto(origin + '/');
+    await page.locator('main input[type=email]').first().fill('merchant@example.test');
+    await page.locator('a[href="/login"]:visible').first().click();
+    await page.locator('input[name=password]').waitFor();
+    assert.equal(pricingRequests, 0, 'Pricing requested during first paint or navigation to login');
+    await page.goto(origin + '/');
+    await page.locator('#pricing').scrollIntoViewIfNeeded();
+    await page.locator('#pricing h3').first().waitFor();
+    assert.equal(pricingRequests, 1, 'Expected a single catalog request when pricing became visible');
+  } finally {
+    await page.close();
+    await context.addCookies(cookies);
+  }
+}
+
 export async function checkRegistration(context, origin, output) {
   const page = await context.newPage();
   page.setDefaultTimeout(6000);

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDb } from './helpers.js';
+import { sql } from 'kysely';
 
 let t: Awaited<ReturnType<typeof createTestDb>>;
 let owner: string;
@@ -14,6 +15,20 @@ beforeAll(async () => {
   storeId = (await t.app.inject({ method: 'POST', url: '/v1/stores', headers: auth(owner), payload: { name: 'Settings test store' } })).json().id;
 }, 60_000);
 afterAll(async () => { await t.app.close(); await t.db.destroy(); });
+
+it('returns only authorized workspace indicators and rejects non-members', async () => {
+  const url = `/v1/stores/${storeId}/workspace-summary`;
+  const read = (id: string) => t.app.inject({ method: 'GET', url, headers: auth(id) });
+  expect((await read(outsider)).statusCode).toBe(404);
+  const staff = await t.addUser('limited-staff@example.com');
+  await sql`with role as (insert into roles (store_id, name) values (${storeId}, 'Limited') returning id)
+    insert into store_memberships (store_id, user_id, role_id) select ${storeId}, ${staff}, id from role`.execute(t.db);
+  const saved = await t.app.inject({ method: 'PUT', url: `/v1/stores/${storeId}/settings/payments`,
+    headers: auth(owner), payload: { values: { payment_snap_enabled: true } } });
+  expect(saved.statusCode).toBe(200);
+  expect((await read(owner)).json()).toEqual({ openOrders: 0, storefrontPublished: false, snapPaymentsEnabled: true });
+  expect((await read(staff)).json()).toEqual({ openOrders: 0, storefrontPublished: false, snapPaymentsEnabled: false });
+});
 
 describe('shipping administration', () => {
   it('persists zones and rates, prevents overlapping active countries, and scopes data to the store', async () => {

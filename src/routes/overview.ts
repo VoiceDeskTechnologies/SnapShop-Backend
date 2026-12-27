@@ -24,6 +24,26 @@ function pctChange(current: number, previous: number): number | null {
 }
 
 export const overviewRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db }) => {
+  // Only the three navigation indicators, with the same permissions as their source routes.
+  app.get('/stores/:storeId/workspace-summary', { preHandler: requireStore(db) }, async (req) => {
+    const { storeId, permissions } = req.tenant!;
+    const result = await sql<{ open_orders: string; published: boolean; payments: boolean }>`
+      select
+        case when ${permissions.has('analytics:read')} then
+          (select count(*) from orders where store_id = ${storeId}::uuid
+            and status = 'open' and fulfilment_status = 'unfulfilled')
+          else 0 end::text as open_orders,
+        ${permissions.has('themes:manage')} and exists (
+          select 1 from storefronts where store_id = ${storeId}::uuid and published_at is not null
+        ) as published,
+        ${permissions.has('settings:read')} and exists (
+          select 1 from store_configuration where store_id = ${storeId}::uuid
+            and section = 'payments' and settings->>'payment_snap_enabled' = 'true'
+        ) as payments`.execute(db);
+    const row = result.rows[0]!;
+    return { openOrders: Number(row.open_orders), storefrontPublished: row.published, snapPaymentsEnabled: row.payments };
+  });
+
   // All figures come from stored orders and tracked analytics events; nothing is estimated.
   app.get('/stores/:storeId/overview', { preHandler: requireStore(db, 'analytics:read') }, async (req) => {
     const { storeId, permissions } = req.tenant!;
@@ -78,29 +98,24 @@ export const overviewRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db }
     };
     const [series, previousSeries] = await Promise.all([seriesFor(current), seriesFor(previous)]);
 
-    const store = await db.selectFrom('stores').select(['currency']).where('id', '=', storeId).executeTakeFirstOrThrow();
-
-    const recentOrders = permissions.has('orders:read')
-      ? await db
+    const [store, recentOrders, topProducts, counts, setupSettings] = await Promise.all([
+      db.selectFrom('stores').select(['currency']).where('id', '=', storeId).executeTakeFirstOrThrow(),
+      permissions.has('orders:read') ? db
           .selectFrom('orders')
           .select(['id', 'order_number', 'email', 'total_cents', 'currency', 'payment_status', 'fulfilment_status', 'placed_at'])
           .where('store_id', '=', storeId)
           .orderBy('placed_at', 'desc')
           .limit(5)
           .execute()
-      : [];
-
-    const topProducts = permissions.has('orders:read')
-      ? (
-          await sql<{ title: string; revenue: string; units: string }>`
+        : [],
+      permissions.has('orders:read') ? sql<{ title: string; revenue: string; units: string }>`
             select oi.title, sum(oi.quantity * oi.unit_price_cents)::text as revenue, sum(oi.quantity)::text as units
             from order_items oi join orders o on o.id = oi.order_id
             where oi.store_id = ${storeId}::uuid and ${PAID} and ${periodCondition('o.placed_at', current)}
             group by oi.title order by sum(oi.quantity * oi.unit_price_cents) desc limit 5`.execute(db)
-        ).rows.map((r) => ({ title: r.title, revenue: Number(r.revenue), units: Number(r.units) }))
-      : [];
-
-    const counts = await sql<{ products: string; physical_products: string; custom_domains: string; active_zones: string; storefront_published: boolean; orders: string; open_orders: string }>`
+          .then(({ rows }) => rows.map((r) => ({ title: r.title, revenue: Number(r.revenue), units: Number(r.units) })))
+        : [],
+      sql<{ products: string; physical_products: string; custom_domains: string; active_zones: string; storefront_published: boolean; orders: string; open_orders: string }>`
       select
         (select count(*) from products where store_id = ${storeId}::uuid)::text as products,
         (select count(*) from products where store_id = ${storeId}::uuid and product_type = 'physical')::text as physical_products,
@@ -110,10 +125,11 @@ export const overviewRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db }
         coalesce((select published_at is not null from storefronts where store_id = ${storeId}::uuid), false) as storefront_published,
         (select count(*) from orders where store_id = ${storeId}::uuid)::text as orders,
         (select count(*) from orders where store_id = ${storeId}::uuid and status = 'open'
-           and fulfilment_status = 'unfulfilled')::text as open_orders`.execute(db);
+           and fulfilment_status = 'unfulfilled')::text as open_orders`.execute(db),
+      sql<{ settings: { dismissedOptional?: string[] } }>`
+      select settings from store_configuration where store_id = ${storeId}::uuid and section = 'general'`.execute(db),
+    ]);
     const c = counts.rows[0]!;
-    const setupSettings = await sql<{ settings: { dismissedOptional?: string[] } }>`
-      select settings from store_configuration where store_id = ${storeId}::uuid and section = 'general'`.execute(db);
     const dismissed = setupSettings.rows[0]?.settings.dismissedOptional ?? [];
 
     return {

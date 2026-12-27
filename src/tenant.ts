@@ -30,13 +30,16 @@ export function requireStore(db: Db, permission?: string) {
     }
     const rows = await db
       .selectFrom('store_memberships as m')
+      .innerJoin('stores as s', 's.id', 'm.store_id')
+      .innerJoin('organisations as o', 'o.id', 's.organisation_id')
+      .leftJoin('platform_merchant_accounts as a', 'a.user_id', 'o.owner_id')
       .leftJoin('role_permissions as rp', 'rp.role_id', 'm.role_id')
-      .select('rp.permission_key')
+      .select(['rp.permission_key', 'a.status as account_status', 's.status as store_status'])
       .where('m.store_id', '=', storeId)
       .where('m.user_id', '=', req.user.id)
       .execute();
     if (rows.length === 0) return reply.code(404).send({ error: 'not_found' });
-    const merchantAccount = await db.selectFrom('stores as s').innerJoin('organisations as o', 'o.id', 's.organisation_id').leftJoin('platform_merchant_accounts as a', 'a.user_id', 'o.owner_id').select(['a.status as account_status','s.status as store_status']).where('s.id', '=', storeId).executeTakeFirst();
+    const merchantAccount = rows[0];
     if (merchantAccount?.account_status === 'suspended') return reply.code(403).send({ error: 'merchant_suspended' });
     if (merchantAccount?.store_status === 'paused' || merchantAccount?.store_status === 'closed') return reply.code(403).send({ error: `store_${merchantAccount.store_status}` });
     const permissions = new Set(rows.flatMap((r) => r.permission_key === null ? [] : [r.permission_key]));
@@ -44,6 +47,7 @@ export function requireStore(db: Db, permission?: string) {
       return reply.code(403).send({ error: 'forbidden', required: permission });
     }
     req.tenant = { storeId, userId: req.user.id, permissions };
+    if (['GET','HEAD','OPTIONS'].includes(req.method)) return;
 
     // Once a newly issued trial has ended, keep read access and plan checkout,
     // but reject store mutations until a paid plan is active.
@@ -56,7 +60,7 @@ export function requireStore(db: Db, permission?: string) {
       subscription.status === 'active' && subscription.current_period_end && subscription.current_period_end <= now ||
       ['past_due','paused','canceled'].includes(subscription.status)
     ));
-    if (subscriptionExpired && !['GET','HEAD','OPTIONS'].includes(req.method)) {
+    if (subscriptionExpired) {
       const path = req.url.split('?')[0] ?? '';
       let planCheckout = path.endsWith('/billing/paypal/orders') && (req.body as { purpose?: string } | undefined)?.purpose === 'plan_purchase';
       const captureMatch = path.match(/\/billing\/paypal\/orders\/([^/]+)\/capture$/);

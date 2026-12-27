@@ -1,7 +1,7 @@
 // Run with tsx after building the adjacent frontend. No cloud credentials required.
 import headings from './workspace-headings.json' with {type:'json'};
 import { chromium } from 'playwright-core';
-import { checkRegistration, checkMenus } from './workspace-interactions.mjs';
+import { checkLanding, checkRegistration, checkMenus } from './workspace-interactions.mjs';
 import { createTestDb } from './helpers.ts';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -86,7 +86,10 @@ try {
     }
   }
   assert.deepEqual(routes.map(r=>r.key).sort(),Object.keys(headings).sort());
-  if (!process.env.ONLY || process.env.REGISTRATION) await checkRegistration(context, origin, output);
+  if (!process.env.ONLY || process.env.REGISTRATION) {
+    await checkLanding(context, origin);
+    await checkRegistration(context, origin, output);
+  }
   const page=await context.newPage();
   const errors=[];
   page.on('pageerror',e=>errors.push(e.message.slice(0,160)));
@@ -102,15 +105,16 @@ try {
       const response=await page.goto(origin+url,{waitUntil:'load',timeout:25000});
       const fallback=key==='/[module]';
       if(expected!==url) await page.waitForURL(origin+expected,{timeout:5000});
-      await page.waitForTimeout(150);
       const main=page.locator('main').first();
+      // The initial response can be the streaming loading state.
+      if (fallback) await page.getByText(/404|not found/i).first().waitFor({timeout:5000});
+      else await main.locator('h1,h2').first().waitFor({state:'attached',timeout:5000});
       const body=await page.locator('body').innerText();
       if(fallback){
         assert.match(body,/404|not found/i);
         row.heading='404';
       }else{
         if(page.url()!==origin+expected || response.status()>=400) row.issues.push(response.status()+' '+page.url());
-        await main.locator('h1,h2').first().waitFor({state:'attached',timeout:5000});
         row.heading=(await main.locator('h1').count()?await main.locator('h1').first().textContent():await main.locator('h2').first().textContent({timeout:1200}).catch(()=>''))||body.slice(-65);
         assert.equal(row.heading,headings[key]);
         const notices=await main.locator('[role=alert]:visible').allInnerTexts();
