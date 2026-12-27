@@ -43,8 +43,14 @@ export const editorStorefrontSettings = z.object({
 
 const storefrontSection = z.object({
   id: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
-  type: z.enum(['announcement', 'header', 'hero', 'slideshow', 'featured-products', 'collection-grid', 'collection-list', 'fashion-categories', 'rich-text', 'image-text', 'video', 'image-gallery', 'benefits', 'faq', 'testimonials', 'promotional-banner', 'logo-showcase', 'socials', 'footer']),
+  type: z.enum(['announcement', 'header', 'menu', 'hero', 'slideshow', 'featured-products', 'collection-grid', 'collection-list', 'fashion-categories', 'rich-text', 'image-text', 'video', 'image-gallery', 'benefits', 'faq', 'testimonials', 'promotional-banner', 'logo-showcase', 'socials', 'footer']),
   enabled: z.boolean(),
+  blocks: z.array(z.object({
+    id: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
+    type: z.literal('link'),
+    enabled: z.boolean(),
+    settings: z.object({ label: z.string().max(100), href: z.string().max(2000) }).strict(),
+  }).strict()).max(20).optional(),
   // Section settings include pixel dimensions such as hero height (620px),
   // alongside small counts and speeds. A 0–100 ceiling rejects valid theme presets.
   settings: z.record(z.string(), z.union([z.string().max(2000), z.number().finite().min(0).max(2000), z.boolean()])).default({}),

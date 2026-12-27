@@ -112,7 +112,7 @@ export const ThemeManifestSchema = z.object({
 });
 
 // These slots surround required commerce controls. Neither slot owns checkout or inventory.
-const commonSections = ['announcement', 'rich-text', 'benefits', 'promotional-banner', 'featured-products'];
+const commonSections = ['announcement', 'menu', 'rich-text', 'benefits', 'promotional-banner', 'featured-products'];
 export const commerceSlots = ['product', 'collection', 'cart'].flatMap(type =>
   ['before', 'after'].map(position => ({
     key: type + ':' + position, type, position,

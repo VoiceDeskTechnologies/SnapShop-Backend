@@ -262,6 +262,11 @@ try {
   }
   assert.ok(results.length,'No matching routes');
   assert.equal(results.filter(r=>r.issues.length).length,0);
+  if (process.env.EDITOR_ELEMENTS) {
+    const { checkEditorElements } = await import('./store-editor-interactions.mjs');
+    const { slug: storeSlug } = await sql('select slug from stores where id=$1', storeId);
+    await checkEditorElements(page, origin, storeSlug);
+  }
 }finally{
   await browser?.close();
   next?.kill();
