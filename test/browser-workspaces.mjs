@@ -1,6 +1,7 @@
 // Run with tsx after building the adjacent frontend. No cloud credentials required.
 import headings from './workspace-headings.json' with {type:'json'};
 import { chromium } from 'playwright-core';
+import { checkRegistration, checkMenus } from './workspace-interactions.mjs';
 import { createTestDb } from './helpers.ts';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -85,6 +86,7 @@ try {
     }
   }
   assert.deepEqual(routes.map(r=>r.key).sort(),Object.keys(headings).sort());
+  if (!process.env.ONLY || process.env.REGISTRATION) await checkRegistration(context, origin, output);
   const page=await context.newPage();
   const errors=[];
   page.on('pageerror',e=>errors.push(e.message.slice(0,160)));
@@ -134,6 +136,7 @@ try {
           await panel.waitFor({state:'hidden'});
         }
         if(/application error|couldn.t load|could not be loaded|unexpected error|404:|this page could not be found/i.test(body))row.issues.push(body.slice(-150));
+        await checkMenus(page, key);
         for(const width of [320,390,768,1024,1440]){
           await page.setViewportSize({width,height:840});
           await page.waitForTimeout(55);
@@ -218,7 +221,7 @@ try {
           row.saved='Local test notice';
         }
       }
-    }catch(e){row.issues.push(e.message.slice(0,200))}
+    }catch(e){row.issues.push(e.message.slice(0,200)); console.error(e.stack?.slice(0,700))}
     row.issues.push(...new Set(errors));
     console.log(JSON.stringify(row));
     await writeFile(join(output,'results.json'),JSON.stringify(results,null,2));

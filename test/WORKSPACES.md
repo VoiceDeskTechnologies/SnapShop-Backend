@@ -17,4 +17,6 @@ Find results in `$env:TEMP/snapshop-workspaces/results.json`. Set `REPORT_DIR` t
 
 The report command creates a searchable, standalone `workspace-report.html` in the results folder. Run it after a full capture in the same folder.
 
+For a focused menu and registration run in PowerShell, set `$env:ONLY='^/(dashboard|admin|online-store/editor|apps/installed)$'` and `$env:REGISTRATION='1'` before running the browser test. The registration test measures controls at eight widths and walks through the landing page signup steps with a simulated new email. It stops before account creation. Menu checks cover touch, mouse, keyboard dismissal, switching dropdowns, expanding submenus and using the collapsed desktop navigation.
+
 A pass covers local rendering, redirects, monitored browser errors, layout and the interactions in the script. It does not validate every role or mutation, live authentication, payment settlement, delivery services or physical-device behavior.
