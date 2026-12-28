@@ -10,10 +10,7 @@ function draftPatch(config: z.infer<typeof ThemeConfigurationSchema>) {
   // Older revisions only own section content. Do not reset unrelated settings on restore.
   const settings = config.settings.editorSettingsVersion === 1 ? editorStorefrontSettings.parse(config.settings) : null;
   if (settings && config.themeId !== settings.design.theme) return null;
-<<<<<<< HEAD
   const studio = ThemeStudioSchema.parse(config.settings.themeStudio ?? {});
-=======
->>>>>>> 6dfe095c54ef885f9586e07f5bb93debd3df87cf
   const sharedHeader = config.sectionGroups.header?.sections;
   const sharedFooter = config.sectionGroups.footer?.sections;
   function withGroups(sections: NonNullable<typeof sharedHeader>) {
@@ -25,25 +22,18 @@ function draftPatch(config: z.infer<typeof ThemeConfigurationSchema>) {
   }
   return {
     ...settings,
-<<<<<<< HEAD
     themeStudio: studio,
     blogTemplates: Object.fromEntries(Object.entries(config.templates).filter(([key]) => /^(blog|article):/.test(key)).map(([key, value]) => [key, value.sections])),
     passwordSections: config.templates.password?.sections ?? [],
     themeAppEmbeds: config.appEmbeds,
-=======
->>>>>>> 6dfe095c54ef885f9586e07f5bb93debd3df87cf
     sharedThemeGroups: Boolean(sharedHeader || sharedFooter),
     sections: withGroups(config.templates.home?.sections ?? []),
     pageSections: Object.fromEntries(Object.entries(config.templates)
       .filter(([key]) => key.startsWith('page:')).map(([key, value]) => [key.slice(5), withGroups(value.sections)])),
-<<<<<<< HEAD
     commerceSections: {
       ...Object.fromEntries(commerceSlots.map(slot => [slot.key, []])),
       ...Object.fromEntries(Object.entries(config.templates).filter(([key]) => resolveCommerceSlot(key)).map(([key, value]) => [key, value.sections])),
     },
-=======
-    commerceSections: Object.fromEntries(commerceSlots.map(slot => [slot.key, config.templates[slot.key]?.sections ?? []])),
->>>>>>> 6dfe095c54ef885f9586e07f5bb93debd3df87cf
   };
 }
 
