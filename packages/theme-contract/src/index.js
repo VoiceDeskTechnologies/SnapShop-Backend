@@ -10,7 +10,9 @@ const jsonValue = z.lazy(() => z.union([
 const identifier = z.string().trim().min(1).max(120).regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*$/);
 const settingTypes = [
   'text', 'textarea', 'richtext', 'number', 'range', 'checkbox', 'select', 'radio', 'color',
-  'image', 'video', 'url', 'product', 'collection', 'menu', 'font', 'spacing', 'alignment', 'datetime',
+  'image', 'image_picker', 'video', 'video_url', 'url', 'product', 'product_list', 'collection', 'collection_list',
+  'menu', 'link_list', 'font', 'font_picker', 'spacing', 'alignment', 'text_alignment', 'datetime', 'inline_richtext',
+  'html', 'liquid', 'css', 'color_background', 'color_scheme', 'color_scheme_group', 'blog', 'article', 'page', 'header', 'paragraph',
 ];
 
 export const ThemeSettingSchema = z.object({
@@ -20,15 +22,19 @@ export const ThemeSettingSchema = z.object({
   default: jsonValue.optional(),
   helpText: z.string().max(500).optional(),
   placeholder: z.string().max(200).optional(),
-  options: z.array(z.object({ label: z.string().min(1).max(120), value: jsonValue }).strict()).max(100).optional(),
+  options: z.array(z.object({ label: z.string().min(1).max(120), value: jsonValue, group: z.string().max(120).optional() }).strict()).max(100).optional(),
   validation: z.object({ min: z.number().finite().optional(), max: z.number().finite().optional(), minLength: z.number().int().min(0).optional(), maxLength: z.number().int().min(0).optional(), pattern: z.string().max(250).optional() }).strict().optional(),
+  min: z.number().finite().optional(), max: z.number().finite().optional(),
+  step: z.number().positive().finite().optional(), unit: z.string().max(12).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  visible_if: z.object({ setting: identifier, equals: jsonValue.optional() }).strict().optional(),
   visibleWhen: z.object({ setting: identifier, equals: jsonValue.optional() }).strict().optional(),
   responsive: z.boolean().default(false),
   dynamicSources: z.array(z.enum(['store', 'product', 'variant', 'collection', 'page', 'article', 'metafield'])).max(10).default([]),
 }).strict().superRefine((setting, context) => {
   if (['select', 'radio'].includes(setting.type) && !setting.options?.length) context.addIssue({ code: 'custom', path: ['options'], message: 'Select and radio settings need at least one option.' });
-  if (setting.type === 'range' && (setting.validation?.min === undefined || setting.validation?.max === undefined)) context.addIssue({ code: 'custom', path: ['validation'], message: 'Range settings need minimum and maximum values.' });
-  if (setting.validation?.min !== undefined && setting.validation?.max !== undefined && setting.validation.min > setting.validation.max) context.addIssue({ code: 'custom', path: ['validation'], message: 'Minimum must not exceed maximum.' });
+  if (setting.type === 'range' && ((setting.validation?.min ?? setting.min) === undefined || (setting.validation?.max ?? setting.max) === undefined)) context.addIssue({ code: 'custom', path: ['validation'], message: 'Range settings need minimum and maximum values.' });
+  if ((setting.validation?.min ?? setting.min ?? -Infinity) > (setting.validation?.max ?? setting.max ?? Infinity)) context.addIssue({ code: 'custom', path: ['validation'], message: 'Minimum must not exceed maximum.' });
 });
 
 export const ThemeBlockDefinitionSchema = z.object({

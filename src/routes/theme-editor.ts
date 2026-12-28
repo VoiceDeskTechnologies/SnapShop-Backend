@@ -11,11 +11,21 @@ function draftPatch(config: z.infer<typeof ThemeConfigurationSchema>) {
   const settings = config.settings.editorSettingsVersion === 1
     ? editorStorefrontSettings.parse(config.settings) : null;
   if (settings && config.themeId !== settings.design.theme) return null;
+  const sharedHeader = config.sectionGroups.header?.sections;
+  const sharedFooter = config.sectionGroups.footer?.sections;
+  function withGroups(sections: NonNullable<typeof sharedHeader>) {
+    return [
+      ...(sharedHeader ?? []),
+      ...sections.filter(section => !(sharedHeader && (section.type === 'header' || (section.type === 'announcement' && section.settings.sectionZone !== 'template'))) && !(sharedFooter && section.type === 'footer')),
+      ...(sharedFooter ?? []),
+    ];
+  }
   return {
     ...settings,
-    sections: config.templates.home?.sections ?? [],
+    sharedThemeGroups: Boolean(sharedHeader || sharedFooter),
+    sections: withGroups(config.templates.home?.sections ?? []),
     pageSections: Object.fromEntries(Object.entries(config.templates)
-      .filter(([key]) => key.startsWith('page:')).map(([key, value]) => [key.slice(5), value.sections])),
+      .filter(([key]) => key.startsWith('page:')).map(([key, value]) => [key.slice(5), withGroups(value.sections)])),
     commerceSections: Object.fromEntries(commerceSlots.map(slot => [slot.key, config.templates[slot.key]?.sections ?? []])),
   };
 }
