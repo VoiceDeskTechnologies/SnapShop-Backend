@@ -1,3 +1,4 @@
+import { buffer } from 'node:stream/consumers';
 import type { FastifyPluginAsync } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { sql } from 'kysely';
@@ -9,7 +10,7 @@ import { CreditGateError, refundCredits, reserveCredits, settleCredits } from '.
 import { getAIUnavailableReason, readAIConfig } from '../ai/config.js';
 import { AIConfigurationError, createAIProvider } from '../ai/provider-factory.js';
 import { AIProviderError } from '../ai/gemini-interactions.js';
-import { getGoogleStorage } from '../google-storage.js';
+import { getStoredObject, getSupabaseStorage, newStorageObjectKey } from '../object-storage.js';
 
 const productBody = z.object({
   title: z.string().trim().min(1).max(255),
@@ -147,11 +148,9 @@ export const productRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db })
       sql<{ id: string; position: number; alt: string }>`select id::text, position, alt from product_images where store_id = ${storeId}::uuid and product_id = ${productId}::uuid order by position`.execute(db),
       db.selectFrom('product_assets').select(['id','asset_type','file_name','content_type','size_bytes','status','created_at','object_key']).where('store_id', '=', storeId).where('product_id', '=', productId).where('status', '=', 'ready').orderBy('created_at', 'desc').execute(),
     ]);
-    const google = getGoogleStorage();
     const assetRows = await Promise.all(assets.map(async ({ object_key, ...asset }) => {
       const row = { ...asset, size_bytes: Number(asset.size_bytes), preview_url: null as string | null };
-      if (!google) return row;
-      try { row.preview_url = (await google.bucket.file(object_key).getSignedUrl({ action: 'read', expires: Date.now() + 60 * 60 * 1000, version: 'v4' }))[0]; }
+      try { row.preview_url = await getStoredObject(object_key)?.signDownload(3600) ?? null; }
       catch (error) { req.log.warn({ err: error, assetId: asset.id }, 'Could not create product asset preview link'); }
       return row;
     }));
@@ -162,8 +161,8 @@ export const productRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db })
     const tenant = req.tenant!;
     const { productId } = z.object({ productId: uuid }).parse(req.params);
     const body = z.object({ assetType: z.enum(['image','video','model']), fileName: z.string().trim().min(1).max(180), contentType: z.string().trim().max(120), sizeBytes: z.number().int().positive(), position: z.number().int().min(0).max(6).optional(), variantId: z.string().uuid().optional(), alt: z.string().trim().max(160).optional().default('') }).parse(req.body);
-    const google = getGoogleStorage();
-    if (!google) return reply.code(503).send({ error: 'google_storage_not_configured' });
+    const storage = getSupabaseStorage();
+    if (!storage) return reply.code(503).send({ error: 'storage_not_configured' });
     const product = await db.selectFrom('products').select(['id','store_id']).where('id', '=', productId).where('store_id', '=', tenant.storeId).executeTakeFirst();
     if (!product) return reply.code(404).send({ error: 'not_found' });
     const ext = body.fileName.split('.').pop()?.toLowerCase() ?? '';
@@ -176,38 +175,38 @@ export const productRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db })
     if (body.variantId && !await db.selectFrom('product_variants').select('id').where('id','=',body.variantId).where('product_id','=',productId).where('store_id','=',tenant.storeId).executeTakeFirst()) return reply.code(404).send({ error: 'not_found' });
     const id = randomUUID();
     const safeName = body.fileName.replace(/[^a-zA-Z0-9._()-]+/g, '_').slice(0, 180);
-    const objectKey = `stores/${tenant.storeId}/products/${productId}/${body.assetType === 'image' ? 'images' : body.assetType}/${id}.${ext}`;
+    const objectKey = newStorageObjectKey(`stores/${tenant.storeId}/products/${productId}/${body.assetType === 'image' ? 'images' : body.assetType}/${id}.${ext}`);
     await db.insertInto('product_assets').values({ id, store_id: tenant.storeId, product_id: productId, asset_type: body.assetType, object_key: objectKey, file_name: safeName, content_type: body.contentType, size_bytes: body.sizeBytes, status: 'uploading', position: body.assetType === 'image' ? body.position ?? null : null, alt: body.alt, variant_id: body.assetType === 'image' ? body.variantId ?? null : null }).execute();
     try {
-      const [uploadUrl] = await google.bucket.file(objectKey).getSignedUrl({ action: 'write', contentType: body.contentType, expires: Date.now() + 15 * 60 * 1000, version: 'v4' });
+      const uploadUrl = await storage.signUpload(objectKey);
       return reply.code(201).send({ assetId: id, uploadUrl, contentType: body.contentType });
     } catch (error) {
       await db.deleteFrom('product_assets').where('id', '=', id).where('store_id', '=', tenant.storeId).execute();
-      req.log.error({ err: error }, 'Google Cloud Storage could not sign the product upload');
-      return reply.code(503).send({ error: 'google_storage_signing_failed' });
+      req.log.error({ err: error }, 'Object storage could not sign the product upload');
+      return reply.code(503).send({ error: 'storage_signing_failed' });
     }
   });
 
   app.post('/stores/:storeId/products/:productId/assets/:assetId/complete', { preHandler: requireStore(db, 'products:write') }, async (req, reply) => {
     const tenant = req.tenant!;
     const { productId, assetId } = z.object({ productId: uuid, assetId: uuid }).parse(req.params);
-    const google = getGoogleStorage();
-    if (!google) return reply.code(503).send({ error: 'google_storage_not_configured' });
     const asset = await db.selectFrom('product_assets').selectAll().where('id', '=', assetId).where('store_id', '=', tenant.storeId).where('product_id', '=', productId).executeTakeFirst();
     if (!asset) return reply.code(404).send({ error: 'not_found' });
+    const file = getStoredObject(asset.object_key);
+    if (!file) return reply.code(503).send({ error: 'storage_not_configured' });
     try {
-      const [metadata] = await google.bucket.file(asset.object_key).getMetadata();
+      const metadata = await file.metadata();
       if (Number(metadata.size) !== Number(asset.size_bytes) || metadata.contentType !== asset.content_type) return reply.code(400).send({ error: 'uploaded_asset_validation_failed' });
       if (asset.asset_type === 'image') {
-        const file = google.bucket.file(asset.object_key); const [raw] = await file.download();
+        const raw = await buffer(await file.openRead());
         let optimized: Buffer;
         try { optimized = await processImage(raw.toString('base64')); } catch (error) { if (error instanceof InvalidImageError) return reply.code(400).send({ error: 'invalid_image' }); throw error; }
-        await file.save(optimized, { resumable: false, metadata: { contentType: 'image/webp', cacheControl: 'public, max-age=31536000, immutable' } });
+        await file.replace(optimized, { contentType: 'image/webp', cacheControl: '31536000' });
         if (asset.variant_id) {
           const old = await db.selectFrom('product_variant_images').select('object_key').where('store_id','=',tenant.storeId).where('variant_id','=',asset.variant_id).executeTakeFirst();
           const saved = await sql<{ id: string }>`insert into product_variant_images (id, store_id, product_id, variant_id, image_data, alt, object_key, content_type, size_bytes) values (${asset.id}::uuid, ${tenant.storeId}::uuid, ${productId}::uuid, ${asset.variant_id}::uuid, null, ${asset.alt}, ${asset.object_key}, 'image/webp', ${optimized.length}) on conflict (variant_id) do update set id=excluded.id, image_data=null, alt=excluded.alt, object_key=excluded.object_key, content_type='image/webp', size_bytes=excluded.size_bytes returning id`.execute(db);
           await db.deleteFrom('product_assets').where('id','=',assetId).where('store_id','=',tenant.storeId).execute();
-          if (old?.object_key && old.object_key !== asset.object_key) await google.bucket.file(old.object_key).delete({ ignoreNotFound: true }).catch(() => {});
+          if (old?.object_key && old.object_key !== asset.object_key) await getStoredObject(old.object_key)?.remove().catch(() => {});
           const savedImage = saved.rows[0]; if (!savedImage) return reply.code(500).send({ error: 'image_save_failed' });
           return { ok: true, image: { id: savedImage.id, variantId: asset.variant_id, alt: asset.alt } };
         }
@@ -219,7 +218,7 @@ export const productRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db })
           if (row) await audit(trx, tenant, 'product.image_saved', 'product', productId, { imageId: row.id, position: row.position });
           return row;
         });
-        if (old?.object_key && old.object_key !== asset.object_key) await google.bucket.file(old.object_key).delete({ ignoreNotFound: true }).catch((error: unknown) => req.log.warn({ err: error, objectKey: old.object_key }, 'Could not remove the replaced product image'));
+        if (old?.object_key && old.object_key !== asset.object_key) await getStoredObject(old.object_key)?.remove().catch((error: unknown) => req.log.warn({ err: error, objectKey: old.object_key }, 'Could not remove the replaced product image'));
         if (!saved) return reply.code(404).send({ error: 'not_found' });
         return { ok: true, image: { id: saved.id, position: saved.position, alt: saved.alt } };
       }
@@ -231,9 +230,9 @@ export const productRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db })
         await trx.deleteFrom('product_assets').where('store_id', '=', tenant.storeId).where('product_id', '=', productId).where('asset_type', '=', asset.asset_type).where('status', '=', 'ready').where('id', '!=', assetId).execute();
         await audit(trx, tenant, 'product.asset_uploaded', 'product', productId, { assetId, assetType: asset.asset_type, sizeBytes: Number(asset.size_bytes) });
       });
-      await Promise.all(old.map(({ object_key }) => google.bucket.file(object_key).delete({ ignoreNotFound: true }).catch((error: unknown) => req.log.warn({ err: error, objectKey: object_key }, 'Unable to remove replaced product asset'))));
+      await Promise.all(old.map(({ object_key }) => getStoredObject(object_key)?.remove().catch((error: unknown) => req.log.warn({ err: error, objectKey: object_key }, 'Unable to remove replaced product asset'))));
       return { ok: true, asset: { id: asset.id, asset_type: asset.asset_type, file_name: asset.file_name, content_type: asset.content_type, size_bytes: Number(asset.size_bytes) } };
-    } catch (error) { req.log.error({ err: error, assetId }, 'Uploaded product asset could not be verified in Google Cloud Storage'); return reply.code(502).send({ error: 'uploaded_asset_verification_failed' }); }
+    } catch (error) { req.log.error({ err: error, assetId }, 'Uploaded product asset could not be verified in object storage'); return reply.code(502).send({ error: 'uploaded_asset_verification_failed' }); }
   });
 
   app.delete('/stores/:storeId/products/:productId/assets/:assetId', { preHandler: requireStore(db, 'products:write') }, async (req, reply) => {
@@ -243,7 +242,7 @@ export const productRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db })
     if (!asset) return reply.code(404).send({ error: 'not_found' });
     if (asset.asset_type === 'image') {
       await db.deleteFrom('product_assets').where('id','=',assetId).where('store_id','=',tenant.storeId).execute();
-      const google = getGoogleStorage(); if (google) await google.bucket.file(asset.object_key).delete({ ignoreNotFound: true }).catch((error: unknown) => req.log.warn({ err: error, assetId }, 'Could not remove incomplete product image upload'));
+      await getStoredObject(asset.object_key)?.remove().catch((error: unknown) => req.log.warn({ err: error, assetId }, 'Could not remove incomplete product image upload'));
       return { ok: true };
     }
     const field = asset.asset_type === 'video' ? 'videoAssetId' : 'modelAssetId';
@@ -252,8 +251,7 @@ export const productRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db })
       await sql`update products set seo = coalesce(seo, '{}'::jsonb) - ${field} where id = ${productId}::uuid and store_id = ${tenant.storeId}::uuid and seo->>${field} = ${assetId}`.execute(trx);
       await audit(trx, tenant, 'product.asset_removed', 'product', productId, { assetId, assetType: asset.asset_type });
     });
-    const google = getGoogleStorage();
-    if (google) await google.bucket.file(asset.object_key).delete({ ignoreNotFound: true }).catch((error: unknown) => req.log.warn({ err: error, assetId }, 'Unable to remove product asset from Google Cloud Storage'));
+    await getStoredObject(asset.object_key)?.remove().catch((error: unknown) => req.log.warn({ err: error, assetId }, 'Unable to remove product asset from object storage'));
     return { ok: true };
   });
 
@@ -280,7 +278,7 @@ export const productRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db })
     if (!params.success) return reply.code(404).send({ error: 'not_found' });
     const removed = await sql<{ id: string; position: number; object_key: string | null }>`delete from product_images where store_id = ${tenant.storeId}::uuid and product_id = ${params.data.productId}::uuid and id = ${params.data.imageId}::uuid returning id::text, position, object_key`.execute(db);
     if (!removed.rows[0]) return reply.code(404).send({ error: 'not_found' });
-    const google = getGoogleStorage(); if (google && removed.rows[0].object_key) await google.bucket.file(removed.rows[0].object_key).delete({ ignoreNotFound: true }).catch((error: unknown) => req.log.warn({ err: error, imageId: params.data.imageId }, 'Could not remove product image from Google Cloud Storage'));
+    if (removed.rows[0].object_key) await getStoredObject(removed.rows[0].object_key)?.remove().catch((error: unknown) => req.log.warn({ err: error, imageId: params.data.imageId }, 'Could not remove product image from object storage'));
     return { ok: true };
   });
 
@@ -290,8 +288,9 @@ export const productRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db })
     const result = await sql<{ image_data: Uint8Array | null; object_key: string | null }>`select image_data, object_key from product_images where store_id = ${tenant.storeId}::uuid and product_id = ${params.data.productId}::uuid and id = ${params.data.imageId}::uuid and status='ready'`.execute(db);
     if (!result.rows[0]) return reply.code(404).send({ error: 'not_found' });
     if (result.rows[0].object_key) {
-      const google = getGoogleStorage(); if (!google) return reply.code(503).send({ error: 'google_storage_not_configured' });
-      return reply.type('image/webp').header('Cache-Control', 'private, max-age=300').header('X-Content-Type-Options', 'nosniff').send(google.bucket.file(result.rows[0].object_key).createReadStream());
+      const file = getStoredObject(result.rows[0].object_key); if (!file) return reply.code(503).send({ error: 'storage_not_configured' });
+      const body = await file.openRead();
+      return reply.type('image/webp').header('Cache-Control', 'private, max-age=300').header('X-Content-Type-Options', 'nosniff').send(body);
     }
     if (!result.rows[0].image_data) return reply.code(404).send({ error: 'not_found' });
     return reply.type('image/webp').header('Cache-Control', 'private, max-age=300').header('X-Content-Type-Options', 'nosniff').send(Buffer.from(result.rows[0].image_data));
@@ -474,8 +473,7 @@ export const productRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db })
       .returning('id')
       .executeTakeFirst();
     if (!res) return reply.code(404).send({ error: 'not_found' });
-    const google = getGoogleStorage();
-    if (google) await Promise.all(assets.map(({ object_key }) => google.bucket.file(object_key).delete({ ignoreNotFound: true }).catch((error: unknown) => req.log.warn({ err: error, objectKey: object_key }, 'Unable to remove deleted product media from Google Cloud Storage'))));
+    await Promise.all(assets.map(({ object_key }) => getStoredObject(object_key)?.remove().catch((error: unknown) => req.log.warn({ err: error, objectKey: object_key }, 'Unable to remove deleted product media from object storage'))));
     await audit(db, tenant, 'product.deleted', 'product', productId);
     return reply.code(204).send();
   });

@@ -1,9 +1,10 @@
+import { buffer } from 'node:stream/consumers';
 import type { FastifyPluginAsync } from 'fastify';
 import { sql } from 'kysely';
 import { z } from 'zod';
 import type { Db } from '../db/index.js';
 import { audit, requireStore } from '../tenant.js';
-import { getGoogleStorage } from '../google-storage.js';
+import { getStoredObject, getSupabaseStorage, newStorageObjectKey } from '../object-storage.js';
 import { InvalidImageError, processImage } from '../image-upload.js';
 
 const uuid = z.string().uuid();
@@ -32,8 +33,8 @@ export const collectionRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db
     const tenant = req.tenant!; const { collectionId, assetId } = z.object({ collectionId: uuid, assetId: uuid }).parse(req.params);
     const asset = await db.selectFrom('collections as c').innerJoin('storefront_media_assets as m',(join) => join.onRef('m.id','=','c.image_asset_id').onRef('m.store_id','=','c.store_id'))
       .select(['m.object_key']).where('c.id','=',collectionId).where('c.store_id','=',tenant.storeId).where('m.id','=',assetId).where('m.status','=','ready').executeTakeFirst();
-    const google = asset ? getGoogleStorage() : null; if (!asset || !google) return reply.code(asset ? 503 : 404).send({ error: asset ? 'google_storage_not_configured' : 'not_found' });
-    const [url] = await google.bucket.file(asset.object_key).getSignedUrl({ action: 'read', expires: Date.now() + 60 * 60 * 1000, version: 'v4' });
+    const file = asset ? getStoredObject(asset.object_key) : null; if (!asset || !file) return reply.code(asset ? 503 : 404).send({ error: asset ? 'storage_not_configured' : 'not_found' });
+    const url = await file.signDownload(3600);
     return { url };
   });
 
@@ -43,27 +44,26 @@ export const collectionRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db
     if (body.sizeBytes > 3 * 1024 * 1024) return reply.code(400).send({ error: 'unsupported_image_file' });
     const collection = await db.selectFrom('collections').select('id').where('store_id','=',tenant.storeId).where('id','=',collectionId).executeTakeFirst();
     if (!collection) return reply.code(404).send({ error: 'not_found' });
-    const google = getGoogleStorage(); if (!google) return reply.code(503).send({ error: 'google_storage_not_configured' });
+    const storage = getSupabaseStorage(); if (!storage) return reply.code(503).send({ error: 'storage_not_configured' });
     const id = crypto.randomUUID(); const ext = body.fileName.split('.').pop()?.toLowerCase() ?? '';
     if (!({ png:'image/png', jpg:'image/jpeg', jpeg:'image/jpeg', webp:'image/webp' } as Record<string,string>)[ext] || ({ png:'image/png', jpg:'image/jpeg', jpeg:'image/jpeg', webp:'image/webp' } as Record<string,string>)[ext] !== body.contentType) return reply.code(400).send({ error: 'unsupported_image_file' });
-    const objectKey = `stores/${tenant.storeId}/collections/${collectionId}/${id}.${ext}`;
+    const objectKey = newStorageObjectKey(`stores/${tenant.storeId}/collections/${collectionId}/${id}.${ext}`);
     await db.insertInto('storefront_media_assets').values({ id, store_id: tenant.storeId, collection_id: collectionId, usage: 'collection', media_type: 'image', object_key: objectKey, file_name: body.fileName.replace(/[^a-zA-Z0-9._()-]+/g,'_').slice(0,180), content_type: body.contentType, size_bytes: body.sizeBytes, alt: body.alt, status: 'uploading' }).execute();
     try {
-      const [uploadUrl] = await google.bucket.file(objectKey).getSignedUrl({ action: 'write', contentType: body.contentType, expires: Date.now() + 15 * 60 * 1000, version: 'v4' });
+      const uploadUrl = await storage.signUpload(objectKey);
       return reply.code(201).send({ assetId: id, uploadUrl, contentType: body.contentType });
-    } catch (error) { await db.deleteFrom('storefront_media_assets').where('id','=',id).where('store_id','=',tenant.storeId).execute(); req.log.error({ err: error, id }, 'Could not sign collection image upload'); return reply.code(503).send({ error: 'google_storage_signing_failed' }); }
+    } catch (error) { await db.deleteFrom('storefront_media_assets').where('id','=',id).where('store_id','=',tenant.storeId).execute(); req.log.error({ err: error, id }, 'Could not sign collection image upload'); return reply.code(503).send({ error: 'storage_signing_failed' }); }
   });
   app.post('/stores/:storeId/collections/:collectionId/image/:assetId/complete', { preHandler: requireStore(db, 'products:write') }, async (req, reply) => {
     const tenant = req.tenant!; const { collectionId, assetId } = z.object({ collectionId: uuid, assetId: uuid }).parse(req.params);
     const asset = await db.selectFrom('storefront_media_assets').selectAll().where('id','=',assetId).where('store_id','=',tenant.storeId).where('collection_id','=',collectionId).where('usage','=','collection').executeTakeFirst();
-    const google = getGoogleStorage(); if (!asset || !google) return reply.code(asset ? 503 : 404).send({ error: asset ? 'google_storage_not_configured' : 'not_found' });
-    const file = google.bucket.file(asset.object_key);
+    const file = asset ? getStoredObject(asset.object_key) : null; if (!asset || !file) return reply.code(asset ? 503 : 404).send({ error: asset ? 'storage_not_configured' : 'not_found' });
     try {
-      const [metadata] = await file.getMetadata();
+      const metadata = await file.metadata();
       if (Number(metadata.size) !== Number(asset.size_bytes) || metadata.contentType !== asset.content_type) return reply.code(400).send({ error: 'uploaded_asset_validation_failed' });
-      const [raw] = await file.download(); let optimized: Buffer;
+      const raw = await buffer(await file.openRead()); let optimized: Buffer;
       try { optimized = await processImage(raw.toString('base64')); } catch (error) { if (error instanceof InvalidImageError) return reply.code(400).send({ error: 'invalid_image' }); throw error; }
-      await file.save(optimized, { resumable: false, metadata: { contentType: 'image/webp', cacheControl: 'public, max-age=31536000, immutable' } });
+      await file.replace(optimized, { contentType: 'image/webp', cacheControl: '31536000' });
       const old = await db.transaction().execute(async (trx) => {
         const collection = await trx.selectFrom('collections').select('image_asset_id').where('id','=',collectionId).where('store_id','=',tenant.storeId).forUpdate().executeTakeFirst();
         if (!collection) return null;
@@ -75,7 +75,7 @@ export const collectionRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db
       if (old && old !== assetId) {
         const oldAsset = await db.selectFrom('storefront_media_assets').select('object_key').where('id','=',old).where('store_id','=',tenant.storeId).executeTakeFirst();
         await db.deleteFrom('storefront_media_assets').where('id','=',old).where('store_id','=',tenant.storeId).execute();
-        if (oldAsset) await google.bucket.file(oldAsset.object_key).delete({ ignoreNotFound: true }).catch(() => {});
+        if (oldAsset) await getStoredObject(oldAsset.object_key)?.remove().catch(() => {});
       }
       return { ok: true, asset: { id: assetId, fileName: asset.file_name, alt: asset.alt } };
     } catch (error) { req.log.error({ err: error, assetId }, 'Collection image could not be verified'); return reply.code(502).send({ error: 'uploaded_asset_verification_failed' }); }
@@ -92,7 +92,7 @@ export const collectionRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db
     if (old) {
       const asset = await db.selectFrom('storefront_media_assets').select('object_key').where('id','=',old).where('store_id','=',tenant.storeId).executeTakeFirst();
       await db.deleteFrom('storefront_media_assets').where('id','=',old).where('store_id','=',tenant.storeId).execute();
-      const google = getGoogleStorage(); if (google && asset) await google.bucket.file(asset.object_key).delete({ ignoreNotFound: true }).catch((error: unknown) => req.log.warn({ err: error, assetId: old }, 'Could not delete collection image from Google Cloud Storage'));
+      if (asset) await getStoredObject(asset.object_key)?.remove().catch((error: unknown) => req.log.warn({ err: error, assetId: old }, 'Could not delete collection image from object storage'));
       await audit(db, tenant, 'collection.image_removed', 'collection', collectionId, { assetId: old });
     }
     return { ok: true };

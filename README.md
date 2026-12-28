@@ -15,6 +15,16 @@ Configure the variables in `.env.example` in the API process environment. The AP
 
 Deploy this repository as a Node service with this folder as the repository root. Use Node 22 or newer, `npm ci` for install, `npm run build` for build and `npm start` to run. Configure `/health` as the health check and set `CORS_ORIGINS` to the deployed web origin. Set `WEB_URL` and `APP_PUBLIC_URL` to the canonical SnapShop web origin.
 
-Apply the SQL migrations in `supabase/migrations` to the connected Supabase project before enabling the corresponding features. Configure Google Cloud Storage for product media and support attachments. `google-cloud-storage-cors.json` documents the bucket CORS settings needed for signed browser uploads.
+Apply the SQL migrations from the workspace's `backend/supabase/migrations` directory to the connected Supabase project before enabling the corresponding features.
+
+## Supabase Storage
+
+Set `SUPABASE_STORAGE_SECRET_KEY` on the API host using the Supabase project's server-only secret key. The API also accepts a legacy `SUPABASE_SERVICE_ROLE_KEY`. It uses `SUPABASE_URL` and the private bucket named by `SUPABASE_STORAGE_BUCKET`, which defaults to `snapshop-assets`.
+
+Run `npm run build` and `npm run storage:setup` with these settings to create the private bucket. If the bucket exists, the setup command checks that it is private. Storefront uploads use signed URLs, and support attachments require an authorized user to request a short-lived download link. Set the project's Storage upload limit high enough for the media you use. SnapShop accepts videos up to 500 MiB and 3D models up to 100 MiB.
+
+For an existing Google bucket, keep its `GOOGLE_CLOUD_*` settings on the API during the rollout so existing files still resolve. After the new API is taking uploads, run `npm run storage:migrate` with the same Storage settings, `DATABASE_URL`, and the Google source credentials. The command copies database-referenced objects under their original keys, verifies the bytes and metadata, and exits unsuccessfully if any object could not be verified. It can be rerun and leaves the source files in place.
+
+After old uploads have finished, rerun the migration for a final check. When it completes with zero failures, remove `GOOGLE_CLOUD_STORAGE_BUCKET` from the API environment and restart the API to serve those same object keys from Supabase. Keep the original bucket until storefront media and private attachment downloads have been checked after the switch.
 
 The API resolves `#theme-contract` through the backend's `package.json` imports map. Keep `packages/theme-contract/src/index.js` and `packages/theme-contract/src/index.d.ts` together in the backend repository. Both the build and the running service need the bundled contract. Render can use `npm ci && npm run build` and `npm start` with the backend repository root as the working directory.

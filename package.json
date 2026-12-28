@@ -12,6 +12,8 @@
     "start": "node dist/src/server.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run --exclude \"dist/**\"",
+    "storage:setup": "node dist/src/storage-maintenance.js setup",
+    "storage:migrate": "node dist/src/storage-maintenance.js migrate",
     "test:workspaces": "node --import tsx test/browser-workspaces.mjs"
   },
   "dependencies": {
@@ -19,6 +21,7 @@
     "@fastify/helmet": "^13.2.0",
     "@fastify/rate-limit": "^11.3.0",
     "@google-cloud/storage": "^9.0.0",
+    "@supabase/storage-js": "^2.121.0",
     "fastify": "^5.12.8",
     "jose": "^6.2.19",
     "kysely": "^0.29.9",

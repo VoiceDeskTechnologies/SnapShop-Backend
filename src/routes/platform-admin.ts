@@ -5,7 +5,7 @@ import { sql } from 'kysely';
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import type { Db } from '../db/index.js';
-import { getGoogleStorage } from '../google-storage.js';
+import { getStoredObject, getSupabaseStorage, newStorageObjectKey } from '../object-storage.js';
 import { getPlatformAccess, platformAudit, requirePlatformPermission } from '../platform-admin.js';
 import { requireStore } from '../tenant.js';
 
@@ -19,9 +19,9 @@ export const platformAdminRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
     if (rows.length !== new Set(ids).size || rows.some((row) => row.ticket_id !== ticketId || row.uploaded_by !== userId || row.status !== 'ready')) throw Object.assign(new Error('invalid_support_attachments'), { statusCode: 400 });
   };
   const signSupportDownload = async (objectKey: string) => {
-    const google = getGoogleStorage();
-    if (!google) throw Object.assign(new Error('google_storage_not_configured'), { statusCode: 503 });
-    return (await google.bucket.file(objectKey).getSignedUrl({ action: 'read', expires: Date.now() + 5 * 60 * 1000, version: 'v4', responseDisposition: 'attachment', responseType: 'application/octet-stream' }))[0];
+    const file = getStoredObject(objectKey);
+    if (!file) throw Object.assign(new Error('storage_not_configured'), { statusCode: 503 });
+    return file.signDownload(300, true);
   };
   app.get('/platform/me', async (req) => {
     const access = await getPlatformAccess(db, req.user!);
@@ -565,16 +565,18 @@ export const platformAdminRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
     const { ticketId } = z.object({ ticketId: z.string().uuid() }).parse(req.params);
     const body = supportFileSchema.parse(req.body);
     if (!await db.selectFrom('platform_support_tickets').select('id').where('id','=',ticketId).executeTakeFirst()) return reply.code(404).send({ error: 'not_found' });
-    const google = getGoogleStorage(); if (!google) return reply.code(503).send({ error: 'google_storage_not_configured' });
-    const id = randomUUID(); const safeName = body.fileName.replace(/[^a-zA-Z0-9._()-]+/g, '_').slice(0,180); const objectKey = `support/${ticketId}/${id}`;
+    const storage = getSupabaseStorage(); if (!storage) return reply.code(503).send({ error: 'storage_not_configured' });
+    const id = randomUUID(); const safeName = body.fileName.replace(/[^a-zA-Z0-9._()-]+/g, '_').slice(0,180); const objectKey = newStorageObjectKey(`support/${ticketId}/${id}`);
     await db.insertInto('platform_support_attachments').values({ id, ticket_id: ticketId, message_id: null, uploaded_by: req.user!.id, file_name: safeName, content_type: body.contentType, size_bytes: body.sizeBytes, object_key: objectKey, status: 'uploading' }).execute();
-    try { const [uploadUrl] = await google.bucket.file(objectKey).getSignedUrl({ action: 'write', contentType: body.contentType, expires: Date.now()+15*60*1000, version: 'v4' }); return reply.code(201).send({ attachmentId:id, uploadUrl, contentType:body.contentType }); }
+    try { const uploadUrl = await storage.signUpload(objectKey); return reply.code(201).send({ attachmentId:id, uploadUrl, contentType:body.contentType }); }
     catch (error) { await db.deleteFrom('platform_support_attachments').where('id','=',id).execute(); req.log.error({err:error},'Could not sign support attachment upload'); return reply.code(503).send({error:'support_upload_signing_failed'}); }
   });
   app.post('/platform/support/tickets/:ticketId/attachments/:attachmentId/complete', { preHandler: requirePlatformPermission(db, 'platform.support.manage') }, async (req, reply) => {
-    const { ticketId, attachmentId } = z.object({ ticketId:z.string().uuid(), attachmentId:z.string().uuid() }).parse(req.params); const google=getGoogleStorage(); if(!google)return reply.code(503).send({error:'google_storage_not_configured'});
+    const { ticketId, attachmentId } = z.object({ ticketId:z.string().uuid(), attachmentId:z.string().uuid() }).parse(req.params);
     const attachment=await db.selectFrom('platform_support_attachments').selectAll().where('id','=',attachmentId).where('ticket_id','=',ticketId).where('uploaded_by','=',req.user!.id).executeTakeFirst(); if(!attachment)return reply.code(404).send({error:'not_found'});
-    try { const [metadata]=await google.bucket.file(attachment.object_key).getMetadata(); if(Number(metadata.size)!==Number(attachment.size_bytes)||metadata.contentType!==attachment.content_type)return reply.code(400).send({error:'uploaded_attachment_validation_failed'}); await db.updateTable('platform_support_attachments').set({status:'ready',updated_at:new Date()}).where('id','=',attachmentId).execute(); return {attachmentId}; } catch { return reply.code(400).send({error:'attachment_upload_missing'}); }
+    const file = getStoredObject(attachment.object_key);
+    if (!file) return reply.code(503).send({ error: 'storage_not_configured' });
+    try { const metadata = await file.metadata(); if(Number(metadata.size)!==Number(attachment.size_bytes)||metadata.contentType!==attachment.content_type)return reply.code(400).send({error:'uploaded_attachment_validation_failed'}); await db.updateTable('platform_support_attachments').set({status:'ready',updated_at:new Date()}).where('id','=',attachmentId).execute(); return {attachmentId}; } catch { return reply.code(400).send({error:'attachment_upload_missing'}); }
   });
   app.get('/platform/support/tickets/:ticketId/attachments/:attachmentId/download', { preHandler: requirePlatformPermission(db, 'platform.support.view') }, async (req, reply) => {
     const {ticketId,attachmentId}=z.object({ticketId:z.string().uuid(),attachmentId:z.string().uuid()}).parse(req.params); const attachment=await db.selectFrom('platform_support_attachments').select(['object_key','message_id']).where('id','=',attachmentId).where('ticket_id','=',ticketId).where('status','=','ready').executeTakeFirst(); if(!attachment?.message_id)return reply.code(404).send({error:'not_found'});
@@ -651,16 +653,20 @@ export const platformAdminRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
   app.post('/stores/:storeId/support/tickets/:ticketId/attachments/upload-url', { preHandler: requireStore(db) }, async (req, reply) => {
     const { ticketId } = z.object({ ticketId:z.string().uuid() }).parse(req.params); const body=supportFileSchema.parse(req.body);
     if (!await db.selectFrom('platform_support_tickets').select('id').where('id','=',ticketId).where('store_id','=',req.tenant!.storeId).where('created_by','=',req.user!.id).executeTakeFirst()) return reply.code(404).send({error:'not_found'});
-    const google=getGoogleStorage(); if(!google)return reply.code(503).send({error:'google_storage_not_configured'}); const id=randomUUID(); const safeName=body.fileName.replace(/[^a-zA-Z0-9._()-]+/g,'_').slice(0,180); const objectKey=`support/${req.tenant!.storeId}/${ticketId}/${id}`;
+    const storage = getSupabaseStorage();
+    if (!storage) return reply.code(503).send({ error: 'storage_not_configured' });
+    const id=randomUUID(); const safeName=body.fileName.replace(/[^a-zA-Z0-9._()-]+/g,'_').slice(0,180); const objectKey = newStorageObjectKey(`support/${req.tenant!.storeId}/${ticketId}/${id}`);
     await db.insertInto('platform_support_attachments').values({id,ticket_id:ticketId,message_id:null,uploaded_by:req.user!.id,file_name:safeName,content_type:body.contentType,size_bytes:body.sizeBytes,object_key:objectKey,status:'uploading'}).execute();
-    try { const [uploadUrl]=await google.bucket.file(objectKey).getSignedUrl({action:'write',contentType:body.contentType,expires:Date.now()+15*60*1000,version:'v4'}); return reply.code(201).send({attachmentId:id,uploadUrl,contentType:body.contentType}); }
+    try { const uploadUrl = await storage.signUpload(objectKey); return reply.code(201).send({attachmentId:id,uploadUrl,contentType:body.contentType}); }
     catch(error){await db.deleteFrom('platform_support_attachments').where('id','=',id).execute();req.log.error({err:error},'Could not sign merchant support attachment upload');return reply.code(503).send({error:'support_upload_signing_failed'});}
   });
   app.post('/stores/:storeId/support/tickets/:ticketId/attachments/:attachmentId/complete', { preHandler: requireStore(db) }, async (req, reply) => {
-    const {ticketId,attachmentId}=z.object({ticketId:z.string().uuid(),attachmentId:z.string().uuid()}).parse(req.params);const google=getGoogleStorage();if(!google)return reply.code(503).send({error:'google_storage_not_configured'});
+    const {ticketId,attachmentId}=z.object({ticketId:z.string().uuid(),attachmentId:z.string().uuid()}).parse(req.params);
     const attachment=await db.selectFrom('platform_support_attachments').selectAll().where('id','=',attachmentId).where('ticket_id','=',ticketId).where('uploaded_by','=',req.user!.id).executeTakeFirst();if(!attachment)return reply.code(404).send({error:'not_found'});
     const ownsTicket=await db.selectFrom('platform_support_tickets').select('id').where('id','=',ticketId).where('store_id','=',req.tenant!.storeId).where('created_by','=',req.user!.id).executeTakeFirst();if(!ownsTicket)return reply.code(404).send({error:'not_found'});
-    try{const [metadata]=await google.bucket.file(attachment.object_key).getMetadata();if(Number(metadata.size)!==Number(attachment.size_bytes)||metadata.contentType!==attachment.content_type)return reply.code(400).send({error:'uploaded_attachment_validation_failed'});await db.updateTable('platform_support_attachments').set({status:'ready',updated_at:new Date()}).where('id','=',attachmentId).execute();return{attachmentId};}catch{return reply.code(400).send({error:'attachment_upload_missing'});}
+    const file = getStoredObject(attachment.object_key);
+    if (!file) return reply.code(503).send({ error: 'storage_not_configured' });
+    try{const metadata = await file.metadata();if(Number(metadata.size)!==Number(attachment.size_bytes)||metadata.contentType!==attachment.content_type)return reply.code(400).send({error:'uploaded_attachment_validation_failed'});await db.updateTable('platform_support_attachments').set({status:'ready',updated_at:new Date()}).where('id','=',attachmentId).execute();return{attachmentId};}catch{return reply.code(400).send({error:'attachment_upload_missing'});}
   });
   app.get('/stores/:storeId/support/tickets/:ticketId/attachments/:attachmentId/download', { preHandler: requireStore(db) }, async (req, reply) => {
     const {ticketId,attachmentId}=z.object({ticketId:z.string().uuid(),attachmentId:z.string().uuid()}).parse(req.params);const ticket=await db.selectFrom('platform_support_tickets').select('id').where('id','=',ticketId).where('store_id','=',req.tenant!.storeId).where('created_by','=',req.user!.id).executeTakeFirst();if(!ticket)return reply.code(404).send({error:'not_found'});

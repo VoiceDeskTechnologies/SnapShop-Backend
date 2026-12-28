@@ -1,3 +1,4 @@
+import { buffer } from 'node:stream/consumers';
 import type { FastifyPluginAsync } from 'fastify';
 import { sql } from 'kysely';
 import { z } from 'zod';
@@ -7,7 +8,7 @@ import { canStoreOperate } from '../subscriptions/access.js';
 import { imageUploadSchema, InvalidImageError, MAX_IMAGE_BASE64, processImage } from '../image-upload.js';
 import { audit, requireStore } from '../tenant.js';
 import { installTheme } from './theme-installations.js';
-import { getGoogleStorage } from '../google-storage.js';
+import { getStoredObject, getSupabaseStorage, newStorageObjectKey } from '../object-storage.js';
 import { mediaRange } from '../media-range.js';
 
 const config = z.object({ headline: z.string().trim().min(1).max(120), description: z.string().max(1000) });
@@ -145,8 +146,7 @@ async function removeUnusedStorefrontMedia(db: Db, storeId: string) {
         and strpos(r.config::text, a.id::text) > 0)
     returning object_key`.execute(db);
   if (!deleted.rows.length) return;
-  const google = getGoogleStorage();
-  if (google) await Promise.all(deleted.rows.map((item) => google.bucket.file(item.object_key).delete({ ignoreNotFound:true }).catch(() => {})));
+  await Promise.all(deleted.rows.map((item) => getStoredObject(item.object_key)?.remove().catch(() => {})));
 }
 
 export const storefrontManagementRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db }) => {
@@ -169,8 +169,8 @@ export const storefrontManagementRoutes: FastifyPluginAsync<{ db: Db }> = async 
     }) };
   });
   app.post('/stores/:storeId/storefront/media/upload-url', { preHandler: requireStore(db, 'themes:manage') }, async (req, reply) => {
-    const tenant = req.tenant!; const body = mediaUploadInput.parse(req.body); const google = getGoogleStorage();
-    if (!google) return reply.code(503).send({ error: 'google_storage_not_configured' });
+    const tenant = req.tenant!; const body = mediaUploadInput.parse(req.body); const storage = getSupabaseStorage();
+    if (!storage) return reply.code(503).send({ error: 'storage_not_configured' });
     const ext = body.fileName.split('.').pop()?.toLowerCase() ?? '';
     const imageTypes: Record<string,string> = { png:'image/png', jpg:'image/jpeg', jpeg:'image/jpeg', webp:'image/webp' };
     const videoTypes: Record<string,string> = { mp4:'video/mp4', webm:'video/webm', mov:'video/quicktime' };
@@ -179,32 +179,32 @@ export const storefrontManagementRoutes: FastifyPluginAsync<{ db: Db }> = async 
       return reply.code(400).send({ error: body.mediaType === 'image' ? 'unsupported_image_file' : 'unsupported_video_file' });
     }
     const id = crypto.randomUUID(); const safeName = body.fileName.replace(/[^a-zA-Z0-9._()-]+/g, '_').slice(0, 180);
-    const objectKey = `stores/${tenant.storeId}/storefront/${body.usage}/${id}.${ext}`;
+    const objectKey = newStorageObjectKey(`stores/${tenant.storeId}/storefront/${body.usage}/${id}.${ext}`);
     await db.insertInto('storefront_media_assets').values({ id, store_id: tenant.storeId, collection_id: null, usage: body.usage, media_type: body.mediaType, object_key: objectKey, file_name: safeName, content_type: body.contentType, size_bytes: body.sizeBytes, alt: body.alt, status: 'uploading' }).execute();
     try {
-      const [uploadUrl] = await google.bucket.file(objectKey).getSignedUrl({ action: 'write', contentType: body.contentType, expires: Date.now() + 15 * 60 * 1000, version: 'v4' });
+      const uploadUrl = await storage.signUpload(objectKey);
       return reply.code(201).send({ assetId: id, uploadUrl, contentType: body.contentType });
     } catch (error) {
       await db.deleteFrom('storefront_media_assets').where('id', '=', id).where('store_id', '=', tenant.storeId).execute();
-      req.log.error({ err: error, assetId: id }, 'Google Cloud Storage could not sign the storefront media upload');
-      return reply.code(503).send({ error: 'google_storage_signing_failed' });
+      req.log.error({ err: error, assetId: id }, 'Object storage could not sign the storefront media upload');
+      return reply.code(503).send({ error: 'storage_signing_failed' });
     }
   });
   app.post('/stores/:storeId/storefront/media/:assetId/complete', { preHandler: requireStore(db, 'themes:manage') }, async (req, reply) => {
-    const tenant = req.tenant!; const { assetId } = z.object({ assetId: z.string().uuid() }).parse(req.params); const google = getGoogleStorage();
-    if (!google) return reply.code(503).send({ error: 'google_storage_not_configured' });
+    const tenant = req.tenant!; const { assetId } = z.object({ assetId: z.string().uuid() }).parse(req.params);
     const asset = await db.selectFrom('storefront_media_assets').selectAll().where('id', '=', assetId).where('store_id', '=', tenant.storeId).executeTakeFirst();
     if (!asset || asset.status !== 'uploading') return reply.code(404).send({ error: 'not_found' });
-    const file = google.bucket.file(asset.object_key);
+    const file = getStoredObject(asset.object_key);
+    if (!file) return reply.code(503).send({ error: 'storage_not_configured' });
     try {
-      const [metadata] = await file.getMetadata();
+      const metadata = await file.metadata();
       if (Number(metadata.size) !== Number(asset.size_bytes) || metadata.contentType !== asset.content_type) return reply.code(400).send({ error: 'uploaded_asset_validation_failed' });
       if (asset.media_type === 'image') {
-        const [raw] = await file.download();
+        const raw = await buffer(await file.openRead());
         let optimized: Buffer;
         try { optimized = await processImage(raw.toString('base64')); }
         catch (error) { if (error instanceof InvalidImageError) return reply.code(400).send({ error: 'invalid_image' }); throw error; }
-        await file.save(optimized, { resumable: false, metadata: { contentType: 'image/webp', cacheControl: 'public, max-age=31536000, immutable' } });
+        await file.replace(optimized, { contentType: 'image/webp', cacheControl: '31536000' });
         await db.updateTable('storefront_media_assets').set({ status: 'ready', content_type: 'image/webp', size_bytes: optimized.length }).where('id', '=', assetId).where('store_id', '=', tenant.storeId).execute();
       } else await db.updateTable('storefront_media_assets').set({ status: 'ready' }).where('id', '=', assetId).where('store_id', '=', tenant.storeId).execute();
       if (asset.usage === 'hero' || asset.usage === 'logo') {
@@ -215,7 +215,7 @@ export const storefrontManagementRoutes: FastifyPluginAsync<{ db: Db }> = async 
         });
       } else await audit(db, tenant, 'storefront.media_uploaded', 'storefront', tenant.storeId, { assetId, fileName: asset.file_name, mediaType: asset.media_type });
       return reply.code(201).send({ ok: true, asset: { id: assetId, usage: asset.usage, mediaType: asset.media_type, fileName: asset.file_name, contentType: asset.media_type === 'image' ? 'image/webp' : asset.content_type, alt: asset.alt, url: `/online-store/editor/media/${assetId}` } });
-    } catch (error) { req.log.error({ err: error, assetId }, 'Storefront media could not be verified in Google Cloud Storage'); return reply.code(502).send({ error: 'uploaded_asset_verification_failed' }); }
+    } catch (error) { req.log.error({ err: error, assetId }, 'Storefront media could not be verified in object storage'); return reply.code(502).send({ error: 'uploaded_asset_verification_failed' }); }
   });
   app.get('/stores/:storeId/storefront/media', { preHandler: requireStore(db, 'themes:manage') }, async (req) => {
     const { mediaType, query } = z.object({ mediaType: z.enum(['image', 'video']), query: z.string().trim().max(120).default('') }).parse(req.query);
@@ -227,10 +227,11 @@ export const storefrontManagementRoutes: FastifyPluginAsync<{ db: Db }> = async 
     return { items: items.map(item => ({ id: item.id, name: item.file_name, alt: item.alt, url: '/online-store/editor/media/' + item.id })) };
   });
   app.get('/stores/:storeId/storefront/media/:assetId', { preHandler: requireStore(db, 'themes:manage') }, async (req, reply) => {
-    const tenant = req.tenant!; const { assetId } = z.object({ assetId: z.string().uuid() }).parse(req.params); const google = getGoogleStorage();
+    const tenant = req.tenant!; const { assetId } = z.object({ assetId: z.string().uuid() }).parse(req.params);
     const asset = await db.selectFrom('storefront_media_assets').select(['object_key','content_type']).where('id', '=', assetId).where('store_id', '=', tenant.storeId).where('status', '=', 'ready').executeTakeFirst();
-    if (!asset || !google) return reply.code(asset ? 503 : 404).send({ error: asset ? 'google_storage_not_configured' : 'not_found' });
-    const [url] = await google.bucket.file(asset.object_key).getSignedUrl({ action: 'read', expires: Date.now() + 60 * 60 * 1000, version: 'v4' });
+    const file = asset ? getStoredObject(asset.object_key) : null;
+    if (!asset || !file) return reply.code(asset ? 503 : 404).send({ error: asset ? 'storage_not_configured' : 'not_found' });
+    const url = await file.signDownload(3600);
     return { url, contentType: asset.content_type };
   });
   app.put('/stores/:storeId/theme-code', { preHandler: requireStore(db, 'themes:manage') }, async (req, reply) => {
@@ -491,12 +492,12 @@ export const publicStorefrontRoutes: FastifyPluginAsync<{ db: Db }> = async (app
         and a.id = ${assetId}::uuid and a.status = 'ready'
         and ((a.asset_type = 'video' and p.seo->>'videoAssetId' = a.id::text) or (a.asset_type = 'model' and p.seo->>'modelAssetId' = a.id::text))`.execute(db);
     if (!asset.rows[0]) return reply.code(404).send({ error: 'not_found' });
-    const google = getGoogleStorage();
-    if (!google) return reply.code(503).send({ error: 'google_storage_not_configured' });
+    const file = getStoredObject(asset.rows[0].object_key);
+    if (!file) return reply.code(503).send({ error: 'storage_not_configured' });
     try {
-      const [url] = await google.bucket.file(asset.rows[0].object_key).getSignedUrl({ action: 'read', expires: Date.now() + 60 * 60 * 1000, version: 'v4' });
+      const url = await file.signDownload(3600);
       return reply.redirect(url, 307);
-    } catch (error) { req.log.error({ err: error, assetId }, 'Product media read link could not be created'); return reply.code(503).send({ error: 'google_storage_signing_failed' }); }
+    } catch (error) { req.log.error({ err: error, assetId }, 'Product media read link could not be created'); return reply.code(503).send({ error: 'storage_signing_failed' }); }
   });
   app.get('/public/stores/:slug/products/:handle/image/:imageId', async (req, reply) => {
     const { slug, handle, imageId } = z.object({
@@ -516,8 +517,9 @@ export const publicStorefrontRoutes: FastifyPluginAsync<{ db: Db }> = async (app
     const row = result.rows[0];
     if (!row) return reply.code(404).send({ error: 'not_found' });
     if (row.object_key) {
-      const google = getGoogleStorage(); if (!google) return reply.code(503).send({ error: 'google_storage_not_configured' });
-      return reply.type('image/webp').header('Cache-Control','public, max-age=31536000, immutable').header('X-Content-Type-Options','nosniff').send(google.bucket.file(row.object_key).createReadStream());
+      const file = getStoredObject(row.object_key); if (!file) return reply.code(503).send({ error: 'storage_not_configured' });
+      const body = await file.openRead();
+      return reply.type('image/webp').header('Cache-Control','public, max-age=31536000, immutable').header('X-Content-Type-Options','nosniff').send(body);
     }
     if (!row.image_data) return reply.code(404).send({ error: 'not_found' });
     return reply.type('image/webp').header('Cache-Control', 'public, max-age=3600')
@@ -529,8 +531,11 @@ export const publicStorefrontRoutes: FastifyPluginAsync<{ db: Db }> = async (app
     }).parse(req.params);
     const media = await db.selectFrom('storefront_media_assets as m').innerJoin('stores as s','s.id','m.store_id').innerJoin('storefronts as f','f.store_id','s.id')
       .select(['m.object_key','m.content_type']).where('s.slug','=',slug).where('s.status','=','active').where('m.id','=',imageId).where('m.usage','=','hero').where('m.status','=','ready').where(sql<boolean>`f.published->>'heroImageId' = m.id::text`).executeTakeFirst();
-    const google = media ? getGoogleStorage() : null;
-    if (media && google) return reply.type(media.content_type).header('Cache-Control','public, max-age=31536000, immutable').header('X-Content-Type-Options','nosniff').send(google.bucket.file(media.object_key).createReadStream());
+    const file = media ? getStoredObject(media.object_key) : null;
+    if (media && file) {
+      const body = await file.openRead();
+      return reply.type(media.content_type).header('Cache-Control','public, max-age=31536000, immutable').header('X-Content-Type-Options','nosniff').send(body);
+    }
     const result = await sql<{ image_data: Uint8Array }>`
       select i.image_data from storefront_hero_images i
       join stores s on s.id = i.store_id
@@ -546,8 +551,11 @@ export const publicStorefrontRoutes: FastifyPluginAsync<{ db: Db }> = async (app
     const { slug, imageId } = z.object({ slug: z.string().regex(/^[a-z0-9-]{3,63}$/), imageId: z.string().uuid() }).parse(req.params);
     const media = await db.selectFrom('storefront_media_assets as m').innerJoin('stores as s','s.id','m.store_id').innerJoin('storefronts as f','f.store_id','s.id')
       .select(['m.object_key','m.content_type']).where('s.slug','=',slug).where('s.status','=','active').where('m.id','=',imageId).where('m.usage','=','logo').where('m.status','=','ready').where(sql<boolean>`f.published->>'logoImageId' = m.id::text`).executeTakeFirst();
-    const google = media ? getGoogleStorage() : null;
-    if (media && google) return reply.type(media.content_type).header('Cache-Control','public, max-age=31536000, immutable').header('X-Content-Type-Options','nosniff').send(google.bucket.file(media.object_key).createReadStream());
+    const file = media ? getStoredObject(media.object_key) : null;
+    if (media && file) {
+      const body = await file.openRead();
+      return reply.type(media.content_type).header('Cache-Control','public, max-age=31536000, immutable').header('X-Content-Type-Options','nosniff').send(body);
+    }
     const result = await sql<{ image_data: Uint8Array }>`
       select i.image_data from storefront_logo_images i
       join stores s on s.id = i.store_id join storefronts f on f.store_id = s.id
@@ -563,24 +571,26 @@ export const publicStorefrontRoutes: FastifyPluginAsync<{ db: Db }> = async (app
     const media = await db.selectFrom('storefront_media_assets as m').innerJoin('stores as s','s.id','m.store_id').innerJoin('storefronts as f','f.store_id','s.id')
       .select(['m.object_key','m.content_type','m.size_bytes']).where('s.slug','=',slug).where('s.status','=','active').where('m.id','=',assetId).where('m.usage','in',['section','hero','logo']).where('m.status','=','ready')
       .where(sql<boolean>`f.published is not null and f.published::text like ${`%${assetId}%`}`).executeTakeFirst();
-    const google = media ? getGoogleStorage() : null;
-    if (!media || !google) return reply.code(404).send({ error: 'not_found' });
+    const file = media ? getStoredObject(media.object_key) : null;
+    if (!media || !file) return reply.code(404).send({ error: 'not_found' });
     const size = Number(media.size_bytes);
     const range = req.headers.range ? mediaRange(req.headers.range, size) : undefined;
     reply.header('Accept-Ranges', 'bytes');
     if (range === null) return reply.code(416).header('Content-Range', `bytes */${size}`).send();
+    const body = await file.openRead(range);
     if (range) reply.code(206).header('Content-Range', `bytes ${range.start}-${range.end}/${size}`);
     return reply.type(media.content_type).header('Cache-Control','public, max-age=31536000, immutable')
       .header('Content-Length', range ? range.end - range.start + 1 : size)
-      .header('X-Content-Type-Options','nosniff').send(google.bucket.file(media.object_key).createReadStream(range));
+      .header('X-Content-Type-Options','nosniff').send(body);
   });
   app.get('/public/stores/:slug/collections/:handle/image', async (req, reply) => {
     const { slug, handle } = z.object({ slug: z.string().regex(/^[a-z0-9-]{3,63}$/), handle: z.string().max(120) }).parse(req.params);
     const media = await db.selectFrom('collections as c').innerJoin('stores as s','s.id','c.store_id').innerJoin('storefront_media_assets as m',(join) => join.onRef('m.id','=','c.image_asset_id').onRef('m.store_id','=','c.store_id'))
       .select(['m.object_key','m.content_type']).where('s.slug','=',slug).where('s.status','=','active').where('c.handle','=',handle).where('c.status','=','active').where('m.status','=','ready').executeTakeFirst();
-    const google = media ? getGoogleStorage() : null;
-    if (!media || !google) return reply.code(404).send({ error: 'not_found' });
-    return reply.type(media.content_type).header('Cache-Control','public, max-age=31536000, immutable').header('X-Content-Type-Options','nosniff').send(google.bucket.file(media.object_key).createReadStream());
+    const file = media ? getStoredObject(media.object_key) : null;
+    if (!media || !file) return reply.code(404).send({ error: 'not_found' });
+    const body = await file.openRead();
+    return reply.type(media.content_type).header('Cache-Control','public, max-age=31536000, immutable').header('X-Content-Type-Options','nosniff').send(body);
   });
   app.get('/public/stores/:slug', async (req, reply) => {
     const { slug } = z.object({ slug: z.string().regex(/^[a-z0-9-]{3,63}$/) }).parse(req.params);
