@@ -67,3 +67,55 @@ describe('contextual setup checklist', () => {
     expect((await t.app.inject({ method: 'POST', url: path, headers: auth(outsider) })).statusCode).toBe(404);
   });
 });
+
+describe('platform announcement presentation and decor', () => {
+  const base = '/v1/platform/announcements';
+  const design = {
+    placement: 'both', barMotion: 'bounce', speed: 21, popupPreset: 'jamaica', effect: 'ribbons',
+    background: '#103A28', text: '#FFFCE8', accent: '#FFD55A',
+    imageUrl: '', actionLabel: 'Get help', actionUrl: '/help-support',
+  };
+
+  it('publishes targeted motion, updates existing notices, and cleans up presentation on deletion', async () => {
+    const admin = await t.addUser('platform-presentation-admin@example.com');
+    await t.db.insertInto('platform_admins').values({
+      user_id: admin, email: 'platform-presentation-admin@example.com', role: 'SUPER_ADMIN', status: 'active', created_by: null,
+    }).execute();
+    const headers = auth(admin);
+    const notice = {
+      title: 'Independence greetings', message: 'Celebrate with SnapShop', kind: 'success',
+      audience: 'selected_merchants', targetIds: [owner], startsAt: '2025-01-01T00:00:00Z',
+      expiresAt: null, active: true, dismissible: true, presentation: design,
+    };
+    expect((await t.app.inject({ method: 'POST', url: base, headers: auth(owner), payload: notice })).statusCode).toBe(403);
+    const saved = await t.app.inject({ method: 'POST', url: base, headers, payload: notice });
+    expect(saved.statusCode).toBe(201);
+    const id = saved.json().announcement.id;
+    const reader = '/v1/stores/' + storeId + '/platform-announcements';
+    const read = () => t.app.inject({ method: 'GET', url: reader, headers: auth(owner) });
+    expect((await read()).json().announcements).toEqual(expect.arrayContaining([expect.objectContaining({ id, presentation: design })]));
+    expect((await t.app.inject({ method: 'GET', url: reader, headers: auth(outsider) })).statusCode).toBe(404);
+    expect((await t.app.inject({ method: 'PUT', url: base + '/' + id, headers, payload: {
+      ...notice, presentation: { ...design, placement: 'popup', speed: 15 },
+    } })).statusCode).toBe(200);
+    expect((await read()).json().announcements.find((item: { id: string }) => item.id === id)?.presentation).toMatchObject({ placement: 'popup', speed: 15 });
+    expect((await t.app.inject({ method: 'POST', url: reader + '/' + id + '/dismiss', headers: auth(owner) })).statusCode).toBe(204);
+    expect((await read()).json().announcements).toEqual([]);
+    expect((await t.app.inject({ method: 'DELETE', url: base + '/' + id, headers })).statusCode).toBe(200);
+    expect(await t.db.selectFrom('platform_settings').select('setting_key').where('setting_key', '=', 'announcement.design.' + id).execute()).toEqual([]);
+  });
+
+  it('persists a seasonal preset and rejects unsupported presets', async () => {
+    const admin = await t.addUser('platform-appearance-admin@example.com');
+    await t.db.insertInto('platform_admins').values({
+      user_id: admin, email: 'platform-appearance-admin@example.com', role: 'SUPER_ADMIN', status: 'active', created_by: null,
+    }).execute();
+    const valid = { preset: 'emancipation', ornament: true, motion: false, accents: true };
+    const save = (value: unknown) => t.app.inject({ method: 'PUT', url: '/v1/platform/settings', headers: auth(admin), payload: { values: { 'platform.appearance': value } } });
+    expect((await save({ ...valid, preset: 'invalid' })).statusCode).toBe(400);
+    expect((await save(valid)).statusCode).toBe(200);
+    const result = await t.app.inject({ method: 'GET', url: '/v1/platform/public-settings', headers: auth(owner) });
+    expect(result.statusCode).toBe(200);
+    expect(result.json().settings).toContainEqual({ setting_key: 'platform.appearance', value: valid });
+  });
+});

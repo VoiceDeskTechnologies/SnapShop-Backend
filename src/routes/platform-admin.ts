@@ -1,3 +1,4 @@
+import { announcementDesignKey, announcementPresentation, appearanceKey, platformAppearance } from '../platform-presentation.js';
 import type { FastifyPluginAsync } from 'fastify';
 import { resolveTxt } from 'node:dns/promises';
 import { sql } from 'kysely';
@@ -346,12 +347,13 @@ export const platformAdminRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
     return { app: appRecord };
   });
 
-  app.get('/platform/settings', { preHandler: requirePlatformPermission(db, 'platform.settings.manage') }, async () => ({ settings: await db.selectFrom('platform_settings').select(['setting_key','value','updated_at']).orderBy('setting_key').execute() }));
+  app.get('/platform/settings', { preHandler: requirePlatformPermission(db, 'platform.settings.manage') }, async () => ({ settings: await db.selectFrom('platform_settings').select(['setting_key','value','updated_at']).where('setting_key', 'not like', 'announcement.design.%').orderBy('setting_key').execute() }));
   app.put('/platform/settings', { preHandler: requirePlatformPermission(db, 'platform.settings.manage') }, async (req) => {
     const body = z.object({ values: z.record(z.string(), z.unknown()).refine((values) => Object.keys(values).length <= 30) }).parse(req.body);
-    const allowed = new Set(['general.supportEmail','general.supportWhatsAppNumber','registration.enabled','themes.publishingEnabled']);
+    const allowed = new Set([appearanceKey, 'general.supportEmail','general.supportWhatsAppNumber','registration.enabled','themes.publishingEnabled']);
     const entries = Object.entries(body.values);
     if (entries.some(([key]) => !allowed.has(key))) throw Object.assign(new Error('unsupported_setting'), { statusCode: 400 });
+    if (Object.hasOwn(body.values, appearanceKey)) platformAppearance.parse(body.values[appearanceKey]);
     const whatsapp = body.values['general.supportWhatsAppNumber'];
     if (whatsapp !== undefined && (typeof whatsapp !== 'string' || (whatsapp !== '' && !/^\+?[1-9]\d{6,14}$/.test(whatsapp)))) throw Object.assign(new Error('invalid_support_whatsapp_number'), { statusCode: 400 });
     for (const [setting_key, value] of entries) {
@@ -360,33 +362,84 @@ export const platformAdminRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
     await platformAudit(db, req, 'platform.settings.update', 'platform_settings', null, { keys: entries.map(([key]) => key) });
     return { ok: true };
   });
-  app.get('/platform/public-settings', async () => ({ settings: await db.selectFrom('platform_settings').select(['setting_key','value']).where('setting_key','in',['general.supportEmail','general.supportWhatsAppNumber','registration.enabled','themes.publishingEnabled']).execute() }));
+  app.get('/platform/public-settings', async () => ({ settings: await db.selectFrom('platform_settings').select(['setting_key','value']).where('setting_key','in',['general.supportEmail','general.supportWhatsAppNumber','registration.enabled','themes.publishingEnabled', appearanceKey]).execute() }));
   app.get('/platform/support/integrations', { preHandler: requirePlatformPermission(db, 'platform.settings.manage') }, async () => ({
     email: { provider: 'Resend', outboundReady: Boolean(process.env.RESEND_API_KEY && process.env.SUPPORT_FROM_EMAIL), inboundReady: Boolean(process.env.RESEND_API_KEY && process.env.RESEND_INBOUND_WEBHOOK_SECRET && process.env.SUPPORT_INBOUND_EMAIL) },
     whatsapp: { mode: 'click_to_chat' },
   }));
 
-  app.get('/platform/announcements', { preHandler: requirePlatformPermission(db, 'platform.announcements.manage') }, async () => ({ announcements: await db.selectFrom('platform_announcements').selectAll().orderBy('created_at','desc').execute() }));
-  app.get('/platform/announcement-targets', { preHandler: requirePlatformPermission(db, 'platform.announcements.manage') }, async () => ({
-    merchants: await db.selectFrom('organisations as o').innerJoin('profiles as p','p.id','o.owner_id').select(['p.id','p.email','p.full_name']).orderBy('p.email').execute(),
+  const manageAnnouncements = requirePlatformPermission(db, 'platform.announcements.manage');
+  const announcementInput = z.object({
+    title: z.string().trim().min(1).max(160), message: z.string().trim().min(1).max(5000),
+    kind: z.enum(['info', 'success', 'warning', 'critical']),
+    audience: z.enum(['all', 'selected_merchants', 'selected_plans']), targetIds: z.array(z.string().uuid()).max(200).default([]),
+    startsAt: z.coerce.date(), expiresAt: z.coerce.date().nullable(), active: z.boolean(), dismissible: z.boolean(),
+    presentation: announcementPresentation.optional(),
+  }).strict().superRefine((body, ctx) => {
+    if (body.expiresAt && body.expiresAt <= body.startsAt) ctx.addIssue({ code: 'custom', path: ['expiresAt'], message: 'Expiry must be after start.' });
+  });
+  async function checkAnnouncementAudience(body: z.infer<typeof announcementInput>) {
+    if (body.audience === 'all') return null;
+    const ids = [...new Set(body.targetIds)];
+    if (!ids.length) return 'announcement_targets_required';
+    if (body.audience === 'selected_merchants') {
+      const targets = await db.selectFrom('organisations').select('owner_id').distinct().where('owner_id','in',ids).execute();
+      return targets.length === ids.length ? null : 'invalid_merchant_target';
+    }
+    const plans = await db.selectFrom('platform_subscription_plans').select('id').where('id','in',ids).where('active','=',true).execute();
+    return plans.length === ids.length ? null : 'invalid_plan_target';
+  }
+  function announcementValues(body: z.infer<typeof announcementInput>) {
+    return {
+      title: body.title, message: body.message, kind: body.kind, audience: body.audience,
+      target_ids: body.audience === 'all' ? [] : [...new Set(body.targetIds)],
+      starts_at: body.startsAt, expires_at: body.expiresAt, active: body.active, dismissible: body.dismissible,
+    };
+  }
+  async function saveAnnouncementDesign(trx: Db, id: string, userId: string, presentation: z.infer<typeof announcementPresentation> | undefined) {
+    if (!presentation) return;
+    const value = JSON.stringify(presentation) as unknown as Record<string, unknown>;
+    await trx.insertInto('platform_settings').values({ setting_key: announcementDesignKey(id), value, updated_by: userId })
+      .onConflict(oc => oc.column('setting_key').doUpdateSet({ value, updated_by: userId, updated_at: new Date() })).execute();
+  }
+  app.get('/platform/announcements', { preHandler: manageAnnouncements }, async () => ({
+    announcements: await db.selectFrom('platform_announcements as a')
+      .leftJoin('platform_settings as design', join => join.on(sql<boolean>`design.setting_key = 'announcement.design.' || a.id::text`))
+      .selectAll('a').select('design.value as presentation').orderBy('a.created_at','desc').execute(),
+  }));
+  app.get('/platform/announcement-targets', { preHandler: manageAnnouncements }, async () => ({
+    merchants: await db.selectFrom('organisations as o').innerJoin('profiles as p','p.id','o.owner_id')
+      .select(['p.id','p.email','p.full_name']).distinct().orderBy('p.email').execute(),
     plans: await db.selectFrom('platform_subscription_plans').select(['id','name']).where('active','=',true).orderBy('name').execute(),
   }));
-  app.post('/platform/announcements', { preHandler: requirePlatformPermission(db, 'platform.announcements.manage') }, async (req, reply) => {
-    const body = z.object({ title: z.string().trim().min(1).max(160), message: z.string().trim().min(1).max(5000), kind: z.enum(['info','success','warning','critical']), audience: z.enum(['all','selected_merchants','selected_plans']), targetIds: z.array(z.string().uuid()).max(200).default([]), startsAt: z.coerce.date(), expiresAt: z.coerce.date().nullable(), active: z.boolean(), dismissible: z.boolean() }).parse(req.body);
-    if (body.audience !== 'all' && body.targetIds.length === 0) return reply.code(400).send({ error: 'announcement_targets_required' });
-    if (body.audience === 'selected_merchants') {
-      const valid = await db.selectFrom('organisations').select((eb) => eb.fn.countAll<number>().as('count')).where('owner_id','in',body.targetIds).executeTakeFirstOrThrow();
-      if (Number(valid.count) !== new Set(body.targetIds).size) return reply.code(400).send({ error: 'invalid_merchant_target' });
-    }
-    if (body.audience === 'selected_plans') {
-      const valid = await db.selectFrom('platform_subscription_plans').select((eb) => eb.fn.countAll<number>().as('count')).where('id','in',body.targetIds).executeTakeFirstOrThrow();
-      if (Number(valid.count) !== new Set(body.targetIds).size) return reply.code(400).send({ error: 'invalid_plan_target' });
-    }
-    const announcement = await db.insertInto('platform_announcements').values({ title: body.title, message: body.message, kind: body.kind, audience: body.audience, target_ids: body.targetIds, starts_at: body.startsAt, expires_at: body.expiresAt, active: body.active, dismissible: body.dismissible, created_by: req.user!.id }).returningAll().executeTakeFirstOrThrow();
+  app.post('/platform/announcements', { preHandler: manageAnnouncements }, async (req, reply) => {
+    const body = announcementInput.parse(req.body);
+    const error = await checkAnnouncementAudience(body);
+    if (error) return reply.code(400).send({ error });
+    const announcement = await db.transaction().execute(async trx => {
+      const item = await trx.insertInto('platform_announcements').values({ ...announcementValues(body), created_by: req.user!.id }).returningAll().executeTakeFirstOrThrow();
+      await saveAnnouncementDesign(trx, item.id, req.user!.id, body.presentation);
+      return item;
+    });
     await platformAudit(db, req, 'announcement.create', 'announcement', announcement.id);
-    return reply.code(201).send({ announcement });
+    return reply.code(201).send({ announcement: { ...announcement, presentation: body.presentation } });
   });
-  app.patch('/platform/announcements/:announcementId', { preHandler: requirePlatformPermission(db,'platform.announcements.manage') }, async (req,reply) => {
+  app.put('/platform/announcements/:announcementId', { preHandler: manageAnnouncements }, async (req, reply) => {
+    const { announcementId } = z.object({ announcementId: z.string().uuid() }).parse(req.params);
+    const body = announcementInput.parse(req.body);
+    const error = await checkAnnouncementAudience(body);
+    if (error) return reply.code(400).send({ error });
+    const announcement = await db.transaction().execute(async trx => {
+      const item = await trx.updateTable('platform_announcements').set({ ...announcementValues(body), updated_at: new Date() })
+        .where('id','=',announcementId).returning('id').executeTakeFirst();
+      if (item) await saveAnnouncementDesign(trx, item.id, req.user!.id, body.presentation);
+      return item;
+    });
+    if (!announcement) return reply.code(404).send({ error: 'not_found' });
+    await platformAudit(db, req, 'announcement.update', 'announcement', announcementId);
+    return { ok: true };
+  });
+  app.patch('/platform/announcements/:announcementId', { preHandler: manageAnnouncements }, async (req,reply) => {
     const {announcementId}=z.object({announcementId:z.string().uuid()}).parse(req.params);
     const body=z.object({active:z.boolean()}).parse(req.body);
     const announcement=await db.updateTable('platform_announcements').set({active:body.active,updated_at:new Date()}).where('id','=',announcementId).returning('id').executeTakeFirst();
@@ -394,9 +447,13 @@ export const platformAdminRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
     await platformAudit(db,req,body.active?'announcement.activate':'announcement.deactivate','announcement',announcementId);
     return {ok:true};
   });
-  app.delete('/platform/announcements/:announcementId', { preHandler: requirePlatformPermission(db, 'platform.announcements.manage') }, async (req, reply) => {
+  app.delete('/platform/announcements/:announcementId', { preHandler: manageAnnouncements }, async (req, reply) => {
     const { announcementId } = z.object({ announcementId: z.string().uuid() }).parse(req.params);
-    const deleted = await db.deleteFrom('platform_announcements').where('id','=',announcementId).returning('id').executeTakeFirst();
+    const deleted = await db.transaction().execute(async trx => {
+      const item = await trx.deleteFrom('platform_announcements').where('id','=',announcementId).returning('id').executeTakeFirst();
+      if (item) await trx.deleteFrom('platform_settings').where('setting_key','=',announcementDesignKey(announcementId)).execute();
+      return item;
+    });
     if (!deleted) return reply.code(404).send({ error: 'not_found' });
     await platformAudit(db, req, 'announcement.delete', 'announcement', announcementId);
     return { ok: true };
@@ -527,9 +584,10 @@ export const platformAdminRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
   app.get('/stores/:storeId/platform-announcements', { preHandler: requireStore(db) }, async (req) => {
     const userId = req.user!.id;
     const now = new Date();
-    const rows = await sql<{id:string;title:string;message:string;kind:string;dismissible:boolean;starts_at:Date;expires_at:Date|null}>`
-      select a.id,a.title,a.message,a.kind,a.dismissible,a.starts_at,a.expires_at
+    const rows = await sql<{id:string;title:string;message:string;kind:string;dismissible:boolean;starts_at:Date;expires_at:Date|null;presentation:unknown}>`
+      select a.id,a.title,a.message,a.kind,a.dismissible,a.starts_at,a.expires_at,design.value as presentation
       from platform_announcements a
+      left join platform_settings design on design.setting_key = 'announcement.design.' || a.id::text
       join stores s on s.id = ${req.tenant!.storeId}::uuid
       join organisations org on org.id = s.organisation_id
       left join platform_announcement_dismissals d on d.announcement_id = a.id and d.user_id = ${userId}::uuid
