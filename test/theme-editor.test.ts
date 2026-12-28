@@ -97,6 +97,40 @@ describe('theme editor configuration and revisions', () => {
     });
   });
 
+  it('publishes custom templates and only exposes the Wishlist launcher for an active installation', async () => {
+    const headers = auth(alice);
+    const created = await t.app.inject({ method: 'POST', url: '/v1/stores', headers, payload: { name: 'Theme Extensions' } });
+    const base = '/v1/stores/' + created.json().id;
+    const url = base + '/theme-editor/config';
+    const catalog = await t.app.inject({ method: 'GET', url: base + '/apps/wishlist', headers });
+    const install = await t.app.inject({ method: 'POST', url: base + '/apps/wishlist/install', headers,
+      payload: { permissions: catalog.json().app.permissions, permissionApproval: true } });
+    expect(install.statusCode).toBe(201);
+
+    const response = await t.app.inject({ method: 'GET', url, headers });
+    const { config, version, storefrontApps } = response.json();
+    expect(storefrontApps).toEqual(['wishlist']);
+    config.settings.themeStudio = {
+      templates: [{ id: 'editorial', name: 'Editorial', type: 'product' }],
+      assignments: { product: { 'blue-coat': 'editorial' } },
+      translations: { fr: { quickAdd: 'Ajout rapide' } },
+    };
+    config.templates['product:custom:editorial:before'] = { sections: [{ id: 'intro', type: 'rich-text', settings: { heading: 'Editorial' } }] };
+    config.appEmbeds = [{ id: 'wishlist', appId: 'wishlist', enabled: true }];
+    const saved = await t.app.inject({ method: 'PUT', url, headers, payload: { expectedVersion: version, config } });
+    expect(saved.statusCode).toBe(200);
+    expect((await t.app.inject({ method: 'POST', url: base + '/storefront/publish', headers, payload: { expectedVersion: saved.json().version } })).statusCode).toBe(200);
+
+    const publicUrl = '/public/stores/theme-extensions';
+    const published = await t.app.inject({ method: 'GET', url: publicUrl });
+    expect(published.json().theme).toMatchObject({
+      wishlistEmbed: true, wishlistAvailable: true, themeStudio: config.settings.themeStudio,
+      commerceSections: { 'product:custom:editorial:before': [{ id: 'intro' }] },
+    });
+    expect((await t.app.inject({ method: 'DELETE', url: base + '/apps/installations/' + install.json().installation.id, headers })).statusCode).toBe(204);
+    expect((await t.app.inject({ method: 'GET', url: publicUrl })).json().theme).toMatchObject({ wishlistEmbed: false, wishlistAvailable: false });
+  });
+
   it('saves versioned drafts, rejects stale writes, restores a revision and isolates stores', async () => {
     const configUrl = `/v1/stores/${storeId}/theme-editor/config`;
     const initial = await t.app.inject({ method: 'GET', url: configUrl, headers: auth(alice) });

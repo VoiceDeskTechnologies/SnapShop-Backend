@@ -1,5 +1,5 @@
 import type { FastifyPluginAsync } from 'fastify';
-import { commerceSlots, migrateLegacyStorefrontSnapshot, ThemeConfigurationSchema } from '#theme-contract';
+import { commerceSlots, resolveCommerceSlot, ThemeStudioSchema, migrateLegacyStorefrontSnapshot, ThemeConfigurationSchema } from '#theme-contract';
 import { sql } from 'kysely';
 import { z } from 'zod';
 import type { Db } from '../db/index.js';
@@ -8,15 +8,32 @@ import { audit, requireStore } from '../tenant.js';
 
 function draftPatch(config: z.infer<typeof ThemeConfigurationSchema>) {
   // Older revisions only own section content. Do not reset unrelated settings on restore.
-  const settings = config.settings.editorSettingsVersion === 1
-    ? editorStorefrontSettings.parse(config.settings) : null;
+  const settings = config.settings.editorSettingsVersion === 1 ? editorStorefrontSettings.parse(config.settings) : null;
   if (settings && config.themeId !== settings.design.theme) return null;
+  const studio = ThemeStudioSchema.parse(config.settings.themeStudio ?? {});
+  const sharedHeader = config.sectionGroups.header?.sections;
+  const sharedFooter = config.sectionGroups.footer?.sections;
+  function withGroups(sections: NonNullable<typeof sharedHeader>) {
+    return [
+      ...(sharedHeader ?? []),
+      ...sections.filter(section => !(sharedHeader && (section.type === 'header' || (section.type === 'announcement' && section.settings.sectionZone !== 'template'))) && !(sharedFooter && section.type === 'footer')),
+      ...(sharedFooter ?? []),
+    ];
+  }
   return {
     ...settings,
-    sections: config.templates.home?.sections ?? [],
+    themeStudio: studio,
+    blogTemplates: Object.fromEntries(Object.entries(config.templates).filter(([key]) => /^(blog|article):/.test(key)).map(([key, value]) => [key, value.sections])),
+    passwordSections: config.templates.password?.sections ?? [],
+    themeAppEmbeds: config.appEmbeds,
+    sharedThemeGroups: Boolean(sharedHeader || sharedFooter),
+    sections: withGroups(config.templates.home?.sections ?? []),
     pageSections: Object.fromEntries(Object.entries(config.templates)
-      .filter(([key]) => key.startsWith('page:')).map(([key, value]) => [key.slice(5), value.sections])),
-    commerceSections: Object.fromEntries(commerceSlots.map(slot => [slot.key, config.templates[slot.key]?.sections ?? []])),
+      .filter(([key]) => key.startsWith('page:')).map(([key, value]) => [key.slice(5), withGroups(value.sections)])),
+    commerceSections: {
+      ...Object.fromEntries(commerceSlots.map(slot => [slot.key, []])),
+      ...Object.fromEntries(Object.entries(config.templates).filter(([key]) => resolveCommerceSlot(key)).map(([key, value]) => [key, value.sections])),
+    },
   };
 }
 
@@ -57,6 +74,9 @@ export const themeEditorRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { d
     return {
       theme: { id: loaded.row.theme_id, slug: loaded.row.theme_slug, version: loaded.row.theme_version },
       config: loaded.configuration,
+      storefrontApps: await db.selectFrom('store_app_installations as installation').innerJoin('platform_apps as app', 'app.id', 'installation.app_id')
+        .select('app.slug').where('installation.store_id', '=', storeId).where('installation.status', '=', 'installed')
+        .where('installation.uninstalled_at', 'is', null).where('app.slug', '=', 'wishlist').execute().then(items => items.map(item => item.slug)),
       version: Number(loaded.row.version),
       publishedVersion: loaded.row.published_version === null ? null : Number(loaded.row.published_version),
       publishedAt: loaded.row.published_at,

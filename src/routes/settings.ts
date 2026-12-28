@@ -126,6 +126,16 @@ export const settingsRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db }
         const value = body.values[key];
         if (value !== undefined && (typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value))) return reply.code(400).send({ error: 'invalid_checkout_color' });
       }
+      for (const [key, options] of [
+        ['checkout_logo_position', ['left', 'center']],
+        ['checkout_field_style', ['outline', 'filled']],
+        ['checkout_font', ['theme', 'sans', 'serif']],
+      ] as const) {
+        const value = body.values[key];
+        if (value !== undefined && !options.some(option => option === value)) return reply.code(400).send({ error: 'invalid_checkout_appearance' });
+      }
+      const banner = body.values.checkout_banner_url;
+      if (banner && (typeof banner !== 'string' || banner.length > 2000 || !URL.canParse(banner) || new URL(banner).protocol !== 'https:')) return reply.code(400).send({ error: 'invalid_checkout_banner' });
       const width = body.values.checkout_logo_width;
       if (width !== undefined && (typeof width !== 'string' || !/^\d{1,3}$/.test(width) || Number(width) < 80 || Number(width) > 320)) return reply.code(400).send({ error: 'invalid_checkout_logo_width' });
     }

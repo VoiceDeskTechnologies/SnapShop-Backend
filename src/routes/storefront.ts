@@ -14,11 +14,22 @@ const config = z.object({ headline: z.string().trim().min(1).max(120), descripti
 const announcement = z.object({ text: z.string().trim().max(180), motion: z.enum(['still', 'scroll']) });
 const storefrontAppearance = z.object({
   headingFont: z.enum(['serif','sans','display','grotesk','rounded','mono']), bodyFont: z.enum(['sans','serif','rounded','mono']),
-  bodySize: z.number().int().min(12).max(20), headingScale: z.number().int().min(80).max(130),
+  bodySize: z.number().int().min(12).max(20), headingScale: z.number().int().min(80).max(150),
   textColor: z.string().regex(/^#[0-9a-fA-F]{6}$/), backgroundColor: z.string().regex(/^#[0-9a-fA-F]{6}$/),
   accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/), buttonTextColor: z.string().regex(/^#[0-9a-fA-F]{6}$/),
-  buttonStyle: z.enum(['solid','outline','pill']), buttonRadius: z.number().int().min(0).max(24),
+  buttonStyle: z.enum(['solid','outline','pill']), buttonRadius: z.number().int().min(0).max(40),
   headerLayout: z.enum(['logo-left','logo-center','stacked']), headerHeight: z.number().int().min(56).max(104), headerBorder: z.boolean(), showSearch: z.boolean(), showBag: z.boolean(), showAccount: z.boolean(),
+  letterSpacing: z.number().min(-1).max(4).optional(), lineHeight: z.number().min(100).max(200).optional(),
+  logoWidth: z.number().min(40).max(300).optional(), mobileLogoUrl: z.string().max(2048).optional(), faviconUrl: z.string().max(2048).optional(),
+  pageWidth: z.number().min(1000).max(1600).optional(), gridGap: z.number().min(0).max(64).optional(), sectionSpacing: z.number().min(0).max(100).optional(),
+  buttonBorder: z.number().min(0).max(5).optional(), cardRadius: z.number().min(0).max(40).optional(), cardShadow: z.number().min(0).max(100).optional(),
+  cardAspectRatio: z.enum(['adapt', 'portrait', 'square']).optional(), quickAdd: z.boolean().optional(), hoverZoom: z.boolean().optional(),
+  showCurrencyCode: z.boolean().optional(), customCss: z.string().max(10000).optional(),
+  predictiveSearch: z.boolean().optional(), searchShowVendor: z.boolean().optional(), searchShowPrice: z.boolean().optional(),
+  colorSchemes: z.array(z.object({
+    id: z.string().uuid(), name: z.string().trim().max(60), background: z.string().regex(/^#[0-9a-f]{6}$/i),
+    text: z.string().regex(/^#[0-9a-f]{6}$/i), accent: z.string().regex(/^#[0-9a-f]{6}$/i), buttonText: z.string().regex(/^#[0-9a-f]{6}$/i),
+  }).strict()).max(8).optional(),
 }).strict();
 const cartSettings = z.object({
   mode: z.enum(['page', 'drawer', 'popout']),
@@ -28,6 +39,7 @@ const cartSettings = z.object({
   showDiscountField: z.boolean(), showPayPalCheckout: z.boolean().default(false), showShippingEstimate: z.boolean(), showFreeShippingProgress: z.boolean(),
   showRecommendations: z.boolean(), showQuantityControls: z.boolean(),
   checkoutButtonStyle: z.enum(['primary', 'outline']),
+  showCartNote: z.boolean().optional(), showVendor: z.boolean().optional(), freeShippingThresholdCents: z.number().int().min(0).max(100000000).optional(),
 }).strict();
 const catalogFilters = z.object({ layout: z.enum(['collapsible','inline','sidebar']), filters: z.array(z.enum(['vendor','type','category','availability','size','color','price'])).max(7), showSort: z.boolean() }).strict();
 // Use the same field validation for standalone settings routes and versioned saves.
@@ -161,7 +173,7 @@ export const storefrontManagementRoutes: FastifyPluginAsync<{ db: Db }> = async 
     if (!google) return reply.code(503).send({ error: 'google_storage_not_configured' });
     const ext = body.fileName.split('.').pop()?.toLowerCase() ?? '';
     const imageTypes: Record<string,string> = { png:'image/png', jpg:'image/jpeg', jpeg:'image/jpeg', webp:'image/webp' };
-    const videoTypes: Record<string,string> = { mp4:'video/mp4', webm:'video/webm' };
+    const videoTypes: Record<string,string> = { mp4:'video/mp4', webm:'video/webm', mov:'video/quicktime' };
     const validType = (body.mediaType === 'image' ? imageTypes : videoTypes)[ext];
     if (!validType || validType !== body.contentType || (body.mediaType === 'image' ? body.sizeBytes > 3 * 1024 * 1024 : body.sizeBytes > 500 * 1024 * 1024)) {
       return reply.code(400).send({ error: body.mediaType === 'image' ? 'unsupported_image_file' : 'unsupported_video_file' });
@@ -204,6 +216,15 @@ export const storefrontManagementRoutes: FastifyPluginAsync<{ db: Db }> = async 
       } else await audit(db, tenant, 'storefront.media_uploaded', 'storefront', tenant.storeId, { assetId, fileName: asset.file_name, mediaType: asset.media_type });
       return reply.code(201).send({ ok: true, asset: { id: assetId, usage: asset.usage, mediaType: asset.media_type, fileName: asset.file_name, contentType: asset.media_type === 'image' ? 'image/webp' : asset.content_type, alt: asset.alt, url: `/online-store/editor/media/${assetId}` } });
     } catch (error) { req.log.error({ err: error, assetId }, 'Storefront media could not be verified in Google Cloud Storage'); return reply.code(502).send({ error: 'uploaded_asset_verification_failed' }); }
+  });
+  app.get('/stores/:storeId/storefront/media', { preHandler: requireStore(db, 'themes:manage') }, async (req) => {
+    const { mediaType, query } = z.object({ mediaType: z.enum(['image', 'video']), query: z.string().trim().max(120).default('') }).parse(req.query);
+    const items = await db.selectFrom('storefront_media_assets').select(['id','file_name','alt'])
+      .where('store_id', '=', req.tenant!.storeId).where('status', '=', 'ready').where('media_type', '=', mediaType)
+      .where('usage', 'in', ['hero', 'logo', 'section'])
+      .$if(Boolean(query), builder => builder.where(sql<boolean>`strpos(lower(file_name), lower(${query})) > 0`))
+      .orderBy('created_at', 'desc').limit(60).execute();
+    return { items: items.map(item => ({ id: item.id, name: item.file_name, alt: item.alt, url: '/online-store/editor/media/' + item.id })) };
   });
   app.get('/stores/:storeId/storefront/media/:assetId', { preHandler: requireStore(db, 'themes:manage') }, async (req, reply) => {
     const tenant = req.tenant!; const { assetId } = z.object({ assetId: z.string().uuid() }).parse(req.params); const google = getGoogleStorage();
@@ -572,7 +593,15 @@ export const publicStorefrontRoutes: FastifyPluginAsync<{ db: Db }> = async (app
     const subscription = await db.selectFrom('platform_subscriptions as sub').innerJoin('platform_subscription_plans as plan','plan.id','sub.plan_id')
       .select(['sub.status','sub.current_period_end','plan.slug as plan_slug']).where('sub.store_id','=',found.id).executeTakeFirst();
     const canRemoveBranding = subscription?.status === 'active' && (!subscription.current_period_end || subscription.current_period_end > new Date()) && subscription.plan_slug !== 'free-trial';
-    const publishedTheme = enforceSnapShopBranding(publicMediaPaths(found.published, slug), canRemoveBranding);
+    const publishedTheme = enforceSnapShopBranding(publicMediaPaths(found.published, slug), canRemoveBranding) as Record<string, unknown>;
+    const installedWishlist = await db.selectFrom('store_app_installations as installation')
+      .innerJoin('platform_apps as app', 'app.id', 'installation.app_id').select('installation.id')
+      .where('installation.store_id', '=', found.id).where('installation.status', '=', 'installed')
+      .where('installation.uninstalled_at', 'is', null).where('app.slug', '=', 'wishlist').executeTakeFirst();
+    const embeds = z.array(z.object({ appId: z.string(), enabled: z.boolean() })).safeParse(publishedTheme.themeAppEmbeds ?? []);
+    publishedTheme.wishlistAvailable = Boolean(installedWishlist);
+    publishedTheme.wishlistEmbed = Boolean(installedWishlist && embeds.success && embeds.data.some(item => item.appId === 'wishlist' && item.enabled));
+    delete publishedTheme.themeAppEmbeds;
     const products = await sql<{
       id: string; title: string; handle: string; description: string; seo: Record<string,unknown>; video_asset_id: string | null; model_asset_id: string | null; product_type: 'physical' | 'digital'; vendor: string | null; tags: string[];
       price_cents: string | null; image_id: string | null; image_alt: string | null;

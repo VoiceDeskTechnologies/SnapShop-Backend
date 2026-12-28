@@ -34,7 +34,7 @@ function emailName(name: string) { return name.slice(0, 120); }
 interface CheckoutPreferences {
   contactMethod: 'email' | 'phone'; requireLastName: boolean; requireShippingAddress: boolean; companyField: boolean;
   orderNotes: boolean; marketingConsent: boolean; termsAcceptance: boolean; inventoryReservation: 'at_order' | 'at_payment'; accountRequirement: 'optional' | 'disabled';
-  appearance: { showLogo: boolean; logoImageId: string | null; logoAlt: string; logoWidth: number; background: string; panel: string; accent: string; text: string };
+  appearance: { showLogo: boolean; logoImageId: string | null; logoAlt: string; logoWidth: number; logoPosition?: 'left' | 'center'; bannerUrl?: string; fieldStyle?: 'outline' | 'filled'; font?: 'theme' | 'sans' | 'serif'; background: string; panel: string; accent: string; text: string };
 }
 
 async function getCheckoutPreferences(db: Db, storeId: string): Promise<CheckoutPreferences> {
@@ -56,6 +56,10 @@ async function getCheckoutPreferences(db: Db, storeId: string): Promise<Checkout
     inventoryReservation: 'at_payment',
     accountRequirement: values.checkout_account_requirement === 'disabled' ? 'disabled' : 'optional',
     appearance: {
+      logoPosition: values.checkout_logo_position === 'center' ? 'center' : 'left',
+      bannerUrl: typeof values.checkout_banner_url === 'string' && URL.canParse(values.checkout_banner_url) && new URL(values.checkout_banner_url).protocol === 'https:' ? values.checkout_banner_url : undefined,
+      fieldStyle: values.checkout_field_style === 'filled' ? 'filled' : 'outline',
+      font: values.checkout_font === 'sans' || values.checkout_font === 'serif' ? values.checkout_font : 'theme',
       showLogo: flag('checkout_show_store_logo', true), logoImageId: imageId,
       logoAlt: typeof published.logoImageAlt === 'string' ? published.logoImageAlt.slice(0, 160) : '',
       logoWidth: Math.min(320, Math.max(80, Number(values.checkout_logo_width) || 180)),

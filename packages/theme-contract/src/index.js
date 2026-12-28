@@ -10,7 +10,9 @@ const jsonValue = z.lazy(() => z.union([
 const identifier = z.string().trim().min(1).max(120).regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*$/);
 const settingTypes = [
   'text', 'textarea', 'richtext', 'number', 'range', 'checkbox', 'select', 'radio', 'color',
-  'image', 'video', 'url', 'product', 'collection', 'menu', 'font', 'spacing', 'alignment', 'datetime',
+  'image', 'image_picker', 'video', 'video_url', 'url', 'product', 'product_list', 'collection', 'collection_list',
+  'menu', 'link_list', 'font', 'font_picker', 'spacing', 'alignment', 'text_alignment', 'datetime', 'inline_richtext',
+  'html', 'liquid', 'css', 'color_background', 'color_scheme', 'color_scheme_group', 'blog', 'article', 'page', 'header', 'paragraph',
 ];
 
 export const ThemeSettingSchema = z.object({
@@ -20,15 +22,19 @@ export const ThemeSettingSchema = z.object({
   default: jsonValue.optional(),
   helpText: z.string().max(500).optional(),
   placeholder: z.string().max(200).optional(),
-  options: z.array(z.object({ label: z.string().min(1).max(120), value: jsonValue }).strict()).max(100).optional(),
+  options: z.array(z.object({ label: z.string().min(1).max(120), value: jsonValue, group: z.string().max(120).optional() }).strict()).max(100).optional(),
   validation: z.object({ min: z.number().finite().optional(), max: z.number().finite().optional(), minLength: z.number().int().min(0).optional(), maxLength: z.number().int().min(0).optional(), pattern: z.string().max(250).optional() }).strict().optional(),
+  min: z.number().finite().optional(), max: z.number().finite().optional(),
+  step: z.number().positive().finite().optional(), unit: z.string().max(12).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  visible_if: z.object({ setting: identifier, equals: jsonValue.optional() }).strict().optional(),
   visibleWhen: z.object({ setting: identifier, equals: jsonValue.optional() }).strict().optional(),
   responsive: z.boolean().default(false),
   dynamicSources: z.array(z.enum(['store', 'product', 'variant', 'collection', 'page', 'article', 'metafield'])).max(10).default([]),
 }).strict().superRefine((setting, context) => {
   if (['select', 'radio'].includes(setting.type) && !setting.options?.length) context.addIssue({ code: 'custom', path: ['options'], message: 'Select and radio settings need at least one option.' });
-  if (setting.type === 'range' && (setting.validation?.min === undefined || setting.validation?.max === undefined)) context.addIssue({ code: 'custom', path: ['validation'], message: 'Range settings need minimum and maximum values.' });
-  if (setting.validation?.min !== undefined && setting.validation?.max !== undefined && setting.validation.min > setting.validation.max) context.addIssue({ code: 'custom', path: ['validation'], message: 'Minimum must not exceed maximum.' });
+  if (setting.type === 'range' && ((setting.validation?.min ?? setting.min) === undefined || (setting.validation?.max ?? setting.max) === undefined)) context.addIssue({ code: 'custom', path: ['validation'], message: 'Range settings need minimum and maximum values.' });
+  if ((setting.validation?.min ?? setting.min ?? -Infinity) > (setting.validation?.max ?? setting.max ?? Infinity)) context.addIssue({ code: 'custom', path: ['validation'], message: 'Minimum must not exceed maximum.' });
 });
 
 export const ThemeBlockDefinitionSchema = z.object({
@@ -124,6 +130,52 @@ export const commerceSlots = ['product', 'collection', 'cart'].flatMap(type =>
     ],
   })));
 
+
+const studioHandle = z.string().max(120).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+const studioId = studioHandle.max(48);
+const studioType = z.enum(['product', 'collection']);
+export const ThemeStudioSchema = z.object({
+  templates: z.array(z.object({ id: studioId, name: z.string().trim().min(1).max(70), type: studioType }).strict()).max(20).default([]),
+  assignments: z.object({
+    product: z.record(studioHandle, studioId).default({}),
+    collection: z.record(studioHandle, studioId).default({}),
+  }).strict().default({ product: {}, collection: {} }),
+  metafields: z.array(z.object({
+    key: z.string().max(80).regex(/^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/),
+    name: z.string().trim().min(1).max(70), resource: z.enum(['store', 'product', 'collection', 'page']),
+    type: z.enum(['text', 'number', 'boolean', 'image', 'color', 'url']),
+    values: z.record(studioHandle, z.union([z.string().max(2000), z.number().finite(), z.boolean()])),
+  }).strict()).max(40).default([]),
+  translations: z.record(z.string().regex(/^[a-z]{2}(?:-[A-Z]{2})?$/), z.partialRecord(
+    z.enum(['searchPlaceholder', 'viewAll', 'quickAdd', 'soldOut', 'newsletterEmail', 'newsletterSubscribe']), z.string().trim().max(200),
+  )).default({}),
+  blogs: z.array(z.object({ handle: studioId, name: z.string().trim().min(1).max(70), posts: z.array(studioHandle).max(100) }).strict()).max(20).default([]),
+}).strict().superRefine((studio, context) => {
+  for (const [key, values] of [
+    ['templates', studio.templates.map(item => item.id)],
+    ['metafields', studio.metafields.map(item => item.resource + ':' + item.key)],
+    ['blogs', studio.blogs.map(item => item.handle)],
+  ]) if (new Set(values).size !== values.length) context.addIssue({ code: 'custom', path: [key], message: 'Identifiers must be unique.' });
+  for (const type of ['product', 'collection']) if (Object.entries(studio.assignments[type]).some(([, id]) => !studio.templates.some(item => item.id === id && item.type === type))) {
+    context.addIssue({ code: 'custom', path: ['assignments', type], message: 'Invalid template assignment.' });
+  }
+  for (const [index, field] of studio.metafields.entries()) {
+    const expected = field.type === 'number' ? 'number' : field.type === 'boolean' ? 'boolean' : 'string';
+    if (Object.keys(field.values).length > 500 || Object.values(field.values).some(value => typeof value !== expected)) {
+      context.addIssue({ code: 'custom', path: ['metafields', index, 'values'], message: 'Invalid metafield values.' });
+    }
+  }
+});
+export function resolveCommerceSlot(key) {
+  const base = commerceSlots.find(slot => slot.key === key);
+  if (base) return base;
+  const match = /^(product|collection):custom:([a-z0-9]+(?:-[a-z0-9]+)*):(before|after)$/.exec(key);
+  if (!match) return undefined;
+  const [, type, templateId, position] = match;
+  const slot = commerceSlots.find(item => item.type === type && item.position === position);
+  return slot && { ...slot, key, templateId };
+}
+
 export const ThemeConfigurationSchema = z.object({
   contractVersion: z.literal(THEME_CONTRACT_VERSION),
   themeId: identifier,
@@ -134,9 +186,19 @@ export const ThemeConfigurationSchema = z.object({
   appEmbeds: z.array(z.object({ id: identifier, appId: identifier, enabled: z.boolean(), settings: z.record(z.string(), jsonValue).default({}) }).strict()).max(100).default([]),
   sourceVersion: z.number().int().min(0).default(0),
   metadata: z.object({ migrationWarnings: z.array(z.string().max(500)).max(100).default([]), legacySnapshot: jsonValue.optional() }).strict().default({}),
-}).strict().superRefine(({ templates }, context) => {
-  for (const slot of commerceSlots) {
-    const sections = templates[slot.key]?.sections ?? [];
+}).strict().superRefine(({ templates, settings }, context) => {
+  const parsed = ThemeStudioSchema.safeParse(settings.themeStudio ?? {});
+  if (!parsed.success) for (const issue of parsed.error.issues) context.addIssue({ code: 'custom', path: ['settings', 'themeStudio', ...issue.path], message: issue.message });
+  for (const [key, template] of Object.entries(templates)) {
+    const slot = resolveCommerceSlot(key);
+    if (!slot) {
+      if (/^(product|collection):custom:/.test(key)) context.addIssue({ code: 'custom', path: ['templates', key], message: 'Invalid custom template key.' });
+      continue;
+    }
+    if (slot.templateId && parsed.success && !parsed.data.templates.some(item => item.id === slot.templateId && item.type === slot.type)) {
+      context.addIssue({ code: 'custom', path: ['templates', key], message: 'Custom template has no definition.' });
+    }
+    const { sections } = template;
     const ids = new Set();
     for (const [index, section] of sections.entries()) {
       if (index >= 30 || !slot.allowed.includes(section.type) || ids.has(section.id)) {
