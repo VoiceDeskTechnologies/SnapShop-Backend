@@ -2,6 +2,7 @@ import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import Fastify from 'fastify';
+import { sql } from 'kysely';
 import { ZodError } from 'zod';
 import type { TokenVerifier } from './auth.js';
 import type { Db } from './db/index.js';
@@ -92,7 +93,7 @@ async function persistOperationalLog(db: Db, context: RequestLogContext) {
 }
 
 async function persistRequestIssue(db: Db, req: FastifyRequest, status: number) {
-  if (status < 400 || req.url.startsWith('/health') || req.url.includes('/platform/error-logs')) return;
+  if (status < 400 || req.url.startsWith('/health') || req.url.startsWith('/ready') || req.url.includes('/platform/error-logs')) return;
   const params = req.params as { storeId?: string; slug?: string } | undefined;
   const source = req.tenant || req.url.startsWith('/v1/stores/') ? 'merchant' : params?.slug ? 'storefront' : 'platform';
   const issue = req.monitorIssue;
@@ -115,6 +116,7 @@ export async function buildApp({ db, verifyToken, corsOrigins = [], rateLimitMax
         if (level < 40) continue;
         const requestId = record.reqId === undefined ? null : String(record.reqId);
         const base = requestId ? requestContexts.get(requestId) : undefined;
+        if (base?.route === '/ready') continue;
         const reportedStoreId = typeof (record.storeId??record.store_id)==='string' ? String(record.storeId??record.store_id) : undefined;
         const reportedStoreSlug = typeof record.storeSlug==='string' ? record.storeSlug : undefined;
         const err = record.err && typeof record.err === 'object' ? record.err as Record<string, unknown> : null;
@@ -191,6 +193,15 @@ export async function buildApp({ db, verifyToken, corsOrigins = [], rateLimitMax
   });
 
   app.get('/health', async () => ({ status: 'ok' }));
+  app.get('/ready', async (req, reply) => {
+    try {
+      await sql`select id from stores limit 1`.execute(db);
+      return { status: 'ready' };
+    } catch (err) {
+      req.log.warn({ err }, 'Database readiness check failed');
+      return reply.code(503).send({ status: 'unavailable' });
+    }
+  });
   await app.register(publicStorefrontRoutes, { db });
   await app.register(publicAuthRoutes, { prefix: '/public', db });
   await app.register(observabilityRoutes, { prefix: '/public', db, ingestSecret: observabilityIngestSecret });

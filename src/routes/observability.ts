@@ -26,8 +26,8 @@ export const observabilityRoutes: FastifyPluginAsync<{ db: Db; ingestSecret?: st
     if (Math.abs(Date.now() - sentAt) > 5 * 60_000) return reply.code(401).send({ error: 'expired_signature' });
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: 'invalid_observability_event' });
-    const canonical = JSON.stringify(parsed.data);
-    const expected = createHmac('sha256', ingestSecret).update(`${timestamp}.${canonical}`).digest();
+    if (!req.rawBody) return reply.code(400).send({ error: 'invalid_observability_event' });
+    const expected = createHmac('sha256', ingestSecret).update(timestamp + '.').update(req.rawBody).digest();
     let actual: Buffer;
     try { actual = Buffer.from(supplied, 'hex'); } catch { return reply.code(401).send({ error: 'invalid_signature' }); }
     if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return reply.code(401).send({ error: 'invalid_signature' });

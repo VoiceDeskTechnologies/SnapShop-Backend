@@ -68,12 +68,13 @@ describe('platform administration security', () => {
       const admin=await addUser('frontend-log-admin@example.com');const merchant=await addUser('frontend-log-merchant@example.com');
       await db.insertInto('platform_admins').values({user_id:admin,email:'frontend-log-admin@example.com',role:'SUPER_ADMIN',status:'active',created_by:null}).execute();
       const created=await app.inject({method:'POST',url:'/v1/stores',headers:{authorization:`Bearer ${merchant}`},payload:{name:'Client error store'}});
-      const event={eventId:randomUUID(),message:'A browser rendering error',route:'/shop/client-error-store/products/example',method:'CLIENT',storeSlug:created.json().slug,errorCode:'TypeError'};
-      const timestamp=String(Date.now());const signature=createHmac('sha256',secret).update(`${timestamp}.${JSON.stringify(event)}`).digest('hex');
-      const response=await app.inject({method:'POST',url:'/public/observability/errors',headers:{'x-snapshop-timestamp':timestamp,'x-snapshop-signature':signature},payload:event});
+      const event={eventId:randomUUID(),message:'  A browser rendering error  ',route:'/shop/client-error-store/products/example',method:'CLIENT',storeSlug:created.json().slug,errorCode:'TypeError'};
+      const body = JSON.stringify(event, null, 2);
+      const timestamp=String(Date.now());const signature=createHmac('sha256',secret).update(`${timestamp}.${body}`).digest('hex');
+      const response=await app.inject({method:'POST',url:'/public/observability/errors',headers:{'content-type':'application/json','x-snapshop-timestamp':timestamp,'x-snapshop-signature':signature},payload:body});
       expect(response.statusCode).toBe(202);
       const logs=await app.inject({method:'GET',url:'/v1/platform/error-logs?source=storefront',headers:{authorization:`Bearer ${admin}`}});
-      expect(logs.json().logs).toEqual(expect.arrayContaining([expect.objectContaining({source:'storefront',store_name:'Client error store',merchant_email:'frontend-log-merchant@example.com',error_code:'TypeError',stack_trace:null})]));
+      expect(logs.json().logs).toEqual(expect.arrayContaining([expect.objectContaining({source:'storefront',store_name:'Client error store',merchant_email:'frontend-log-merchant@example.com',error_code:'TypeError',message:'A browser rendering error',stack_trace:null})]));
       const rejected=await app.inject({method:'POST',url:'/public/observability/errors',headers:{'x-snapshop-timestamp':timestamp,'x-snapshop-signature':'0'.repeat(64)},payload:event});
       expect(rejected.statusCode).toBe(401);
     } finally { await app.close(); await db.destroy(); }

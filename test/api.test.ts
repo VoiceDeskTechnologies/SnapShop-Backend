@@ -26,6 +26,17 @@ afterAll(async () => {
   await t.app.close();
 });
 
+describe('deployment health', () => {
+  it('reports liveness and checks the migrated database without authentication', async () => {
+    const live = await t.app.inject({ method: 'GET', url: '/health' });
+    const ready = await t.app.inject({ method: 'GET', url: '/ready' });
+    expect(live.statusCode).toBe(200);
+    expect(live.json()).toEqual({ status: 'ok' });
+    expect(ready.statusCode).toBe(200);
+    expect(ready.json()).toEqual({ status: 'ready' });
+  });
+});
+
 describe('authentication', () => {
   it('rejects requests without a valid token', async () => {
     expect((await t.app.inject({ method: 'GET', url: '/v1/me' })).statusCode).toBe(401);

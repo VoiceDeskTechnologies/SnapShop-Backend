@@ -13,9 +13,18 @@ Configure the variables in `.env.example` in the API process environment. The AP
 
 ## Deployment
 
-Deploy this repository as a Node service with this folder as the repository root. Use Node 22 or newer, `npm ci` for install, `npm run build` for build and `npm start` to run. Configure `/health` as the health check and set `CORS_ORIGINS` to the deployed web origin. Set `WEB_URL` and `APP_PUBLIC_URL` to the canonical SnapShop web origin.
+Deploy this repository as a Node service with this folder as the repository root. Use Node 22 or newer, `npm ci` for install, `npm run build` for build and `npm start` to run. Configure `/ready` as the health check for database-backed readiness and set `CORS_ORIGINS` to the deployed web origin. Set `WEB_URL` and `APP_PUBLIC_URL` to the canonical SnapShop web origin.
 
-Apply the SQL migrations from the workspace's `backend/supabase/migrations` directory to the connected Supabase project before enabling the corresponding features.
+Apply the SQL migrations from this repository's `supabase/migrations` directory to the connected Supabase project before enabling the corresponding features.
+
+## Launch verification
+
+After building, run `npm run launch:check` in the API environment. It checks database connectivity, required tables, and private Supabase Storage access. It reports missing provider settings by name and exits nonzero if database or storage verification fails. Provider environment values alone do not prove wallet, webhook, or email delivery.
+
+- In Supabase Auth, set the Site URL to the production web origin and allow `<web-origin>/auth/recovery` as a redirect URL. Verify registration email and the password reset flow with a test account.
+- Verify Stripe subscription and checkout webhook delivery at `<api-origin>/webhooks/stripe`. If PayPal is enabled, verify `<api-origin>/webhooks/paypal` and the merchant connection in Settings ? Payments.
+- Confirm the Resend sender domain, outbound test delivery, and the inbound support address and webhook at `<api-origin>/webhooks/resend/support`.
+- Confirm the production domain points to the intended deployment. Test a published storefront, media, shipping, taxes, and a sandbox checkout with that store?s settings before accepting orders.
 
 ## Supabase Storage
 

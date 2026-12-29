@@ -5,7 +5,7 @@ import { createDb } from './db/index.js';
 
 const config = loadConfig();
 const app = await buildApp({
-  db: createDb(config.DATABASE_URL),
+  db: createDb(config.DATABASE_URL, { connectionTimeoutMillis: 4000 }),
   verifyToken: createSupabaseVerifier(config.SUPABASE_URL, config.SUPABASE_JWT_SECRET),
   corsOrigins: config.CORS_ORIGINS.split(',').map((o) => o.trim()),
   rateLimitMax: config.RATE_LIMIT_MAX,

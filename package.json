@@ -12,6 +12,7 @@
     "start": "node dist/src/server.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run --exclude \"dist/**\"",
+    "launch:check": "node dist/src/launch-check.js",
     "storage:setup": "node dist/src/storage-maintenance.js setup",
     "storage:migrate": "node dist/src/storage-maintenance.js migrate",
     "test:workspaces": "node --import tsx test/browser-workspaces.mjs"
