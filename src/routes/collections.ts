@@ -13,7 +13,7 @@ const bodySchema = z.object({ title: z.string().trim().min(1).max(255), handle: 
 export const collectionRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db }) => {
   app.get('/stores/:storeId/collections', { preHandler: requireStore(db, 'products:read') }, async (req) => {
     const { storeId } = req.tenant!; const q = z.object({ q: z.string().max(100).optional() }).parse(req.query).q;
-    let query = db.selectFrom('collections as c').select(['c.id', 'c.title', 'c.handle', 'c.description', 'c.status', 'c.updated_at'])
+    let query = db.selectFrom('collections as c').select(['c.id', 'c.title', 'c.handle', 'c.description', 'c.status', 'c.updated_at', 'c.image_asset_id'])
       .select((eb) => eb.selectFrom('collection_products as cp').select(eb.fn.countAll<number>().as('count')).whereRef('cp.collection_id', '=', 'c.id').as('product_count'))
       .where('c.store_id', '=', storeId).orderBy('c.updated_at', 'desc');
     if (q) query = query.where('c.title', 'ilike', `%${q.replace(/[%_\\]/g, '\\$&')}%`);

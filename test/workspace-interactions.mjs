@@ -1,6 +1,94 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 
+export async function checkStorefrontRoutes(context, origin, slug, workspacePaths, publishStore) {
+  const draftStore = await context.request.get(`${origin}/shop/${slug}`);
+  assert.ok(draftStore.status() === 404 || /This page is unavailable|NEXT_HTTP_ERROR_FALLBACK;404/.test(await draftStore.text()),
+    'Expected the test store to be unpublished');
+  const page = await context.newPage();
+  try {
+    const editorUrl = origin + '/online-store/editor';
+    await page.goto(editorUrl);
+    const frame = page.frameLocator('iframe[src="/theme-editor-preview"]');
+    for (const [choice, heading] of [
+      ['Products', 'Products'], ['Canvas tote', 'Canvas tote'], ['Collections', 'Collections'],
+      ['Field notes', 'Field notes'], ['Shopping bag', 'Your bag'], ['Checkout', 'Payment'],
+      ['Shipping', 'Where should we send it?'], ['Draft story', 'Draft story'],
+      ['Password page', 'Opening soon'], ['404 page', 'This page is unavailable.'],
+      ['Homepage', null],
+    ]) {
+      await page.locator('.ssc-page-picker > button').click();
+      const picker = page.getByRole('listbox', { name: 'Choose storefront page' });
+      await picker.getByRole('searchbox').fill(choice);
+      await picker.getByRole('option').filter({ has: page.getByText(choice, { exact: true }) }).click();
+      await frame.getByRole('heading', heading ? { name: heading } : { level: 1 }).first().waitFor({ timeout: 15000 });
+      assert.equal(page.url(), editorUrl, choice + ' should stay in the editor');
+    }
+  } finally {
+    await page.close();
+  }
+
+  await publishStore();
+  const storefrontBase = '/shop/' + slug;
+  const publicPaths = [
+    '/', '/pricing', '/help', '/legal/terms', '/legal/privacy', '/theme-demos/fashion-snapshop',
+    '/theme-demos/fashion-snapshop/products', '/theme-demos/fashion-snapshop/collections',
+    '/theme-demos/fashion-snapshop/cart', '/theme-demos/fashion-snapshop/shipping',
+    '/theme-demos/fashion-snapshop/search?q=dress',
+    ...['', '/products', '/products/canvas-tote', '/collections', '/collections/field-notes', '/cart', '/search',
+      '/about', '/faq', '/contact', '/terms', '/privacy', '/returns', '/password'].map(path => storefrontBase + path),
+  ];
+  const anonymous = await context.browser().newContext();
+  try {
+    for (const path of publicPaths) {
+      const response = await anonymous.request.get(origin + path, { maxRedirects: 0 });
+      assert.equal(response.status(), 200, path + ' should be publicly accessible');
+    }
+    const storefront = await anonymous.newPage();
+    try {
+      for (const [path, title] of [
+        ['/products', 'Shop all styles'],
+        ['/collections/field-notes', 'Field notes'],
+        ['/search?q=tote', 'Search'],
+      ]) {
+        await storefront.goto(origin + storefrontBase + path);
+        await storefront.getByRole('heading', { level: 1, name: title }).waitFor({ timeout: 10000 });
+      }
+    } finally {
+      await storefront.close();
+    }
+  } finally {
+    await anonymous.close();
+  }
+
+  const links = new Set(workspacePaths);
+  for (const [index, path] of [...workspacePaths, ...publicPaths].entries()) {
+    const response = await context.request.get(origin + path);
+    assert.ok(response.ok(), `${path} returned ${response.status()}`);
+    const body = await response.text();
+    for (const match of body.matchAll(/<a\b[^>]*\bhref="([^"]+)"/g)) {
+      const url = new URL(match[1].replaceAll('&amp;', '&'), origin);
+      if (url.origin !== origin || url.pathname.startsWith('/api/')) continue;
+      links.add(url.pathname + url.search);
+    }
+    if (path.startsWith('/theme-demos/')) {
+      for (const match of body.matchAll(/<img\b[^>]*\bsrc="([^"]+)"/g)) {
+        const url = new URL(match[1].replaceAll('&amp;', '&'), origin);
+        if (url.origin === origin && (url.pathname.startsWith('/theme-assets/') || url.pathname.includes('/image/'))) links.add(url.pathname);
+      }
+    }
+    if (index % 20 === 0) process.stdout.write(`Scanned ${index + 1} route pages\n`);
+  }
+  const broken = [];
+  for (const path of links) {
+    const response = await context.request.get(origin + path);
+    if (response.status() === 404 || response.headers()['content-type']?.includes('text/html') &&
+      /<h1[^>]*>This page is unavailable\.<\/h1>|That settings section was not found\.|Application error: a server-side exception|Attempted to call .* from the server/.test(await response.text())) broken.push(path);
+  }
+  assert.deepEqual(broken, [], 'Broken local links in seeded workspaces and public pages');
+  process.stdout.write(`Draft page switching passed on an unpublished store. Checked ${links.size} local destinations.\n`);
+}
+
 async function checkControls(container) {
   const clipped = await container.locator('input:visible, select:visible, button:visible, a:visible').evaluateAll(nodes =>
     nodes.filter(node => {

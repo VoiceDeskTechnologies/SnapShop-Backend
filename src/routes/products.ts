@@ -40,6 +40,7 @@ const listQuery = z.object({
   q: z.string().max(100).optional(),
   status: z.enum(['draft', 'active', 'archived']).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(25),
+  includeVariants: z.enum(['true']).optional(),
   offset: z.coerce.number().int().min(0).default(0),
 });
 
@@ -52,7 +53,7 @@ function handleFrom(title: string): string {
 export const productRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db }) => {
   app.get('/stores/:storeId/products', { preHandler: requireStore(db, 'products:read') }, async (req) => {
     const { storeId } = req.tenant!;
-    const { q, status, limit, offset } = listQuery.parse(req.query);
+    const { q, status, limit, offset, includeVariants } = listQuery.parse(req.query);
     let query = db
       .selectFrom('products as p')
       .leftJoin('product_variants as v', 'v.product_id', 'p.id')
@@ -76,6 +77,17 @@ export const productRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db })
       .orderBy('p.created_at', 'desc')
       .limit(limit)
       .offset(offset);
+    query = query.$if(Boolean(includeVariants), builder => builder.select(sql<{
+      id: string; title: string; priceCents: number; available: number; options: Record<string, string>;
+    }[]>`coalesce((
+      select jsonb_agg(jsonb_build_object('id', variant.id, 'title', variant.title,
+        'priceCents', variant.price_cents, 'available', case when p.product_type = 'digital' then 999 else coalesce(level.available, 0) end,
+        'options', variant.options) order by variant.position)
+      from product_variants variant
+      left join inventory_levels level on level.variant_id = variant.id and level.store_id = variant.store_id
+        and level.location_id = (select id from locations where store_id = p.store_id and is_default = true limit 1)
+      where variant.product_id = p.id and variant.store_id = p.store_id
+    ), '[]'::jsonb)`.as('variants')));
     if (status) query = query.where('p.status', '=', status);
     if (q) query = query.where('p.title', 'ilike', `%${q.replace(/[%_\\]/g, '\\$&')}%`);
     const rows = await query.execute();

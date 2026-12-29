@@ -1,7 +1,7 @@
 // Run with tsx after building the adjacent frontend. No cloud credentials required.
 import headings from './workspace-headings.json' with {type:'json'};
 import { chromium } from 'playwright-core';
-import { checkLanding, checkRegistration, checkMenus } from './workspace-interactions.mjs';
+import { checkLanding, checkRegistration, checkMenus, checkStorefrontRoutes } from './workspace-interactions.mjs';
 import { createTestDb } from './helpers.ts';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -55,7 +55,7 @@ try {
   const port=process.env.TEST_PORT || '31876';
   const origin = 'http://127.0.0.1:'+port;
   next = spawn(process.execPath,['node_modules/next/dist/bin/next','start','-p',port,'-H','127.0.0.1'],{
-    cwd:frontend,windowsHide:true,stdio:'inherit',env:{ ...process.env,NEXT_TELEMETRY_DISABLED:'1',NEXT_PUBLIC_API_URL:api,
+    cwd:frontend,windowsHide:true,stdio:'inherit',env:{ ...process.env,NEXT_TELEMETRY_DISABLED:'1',NEXT_PUBLIC_API_URL:api, NEXT_PUBLIC_WEB_URL:origin,
       NEXT_PUBLIC_SUPABASE_URL:'http://127.0.0.1:'+auth.address().port,NEXT_PUBLIC_SUPABASE_ANON_KEY:'local-test' }
   });
   for(let n=0;n<100;n++){
@@ -86,6 +86,15 @@ try {
     }
   }
   assert.deepEqual(routes.map(r=>r.key).sort(),Object.keys(headings).sort());
+  if (process.env.LINK_AUDIT) {
+    await sql("update collections set status='active' where id=$1", collectionId);
+    await sql("insert into collection_products(store_id,collection_id,product_id) values ($1,$2,$3)", storeId, collectionId, productId);
+    await request(base+'/pages', { handle:'draft-story', title:'Draft story', body:'Available only in the theme editor.' });
+    const store = await sql('select slug from stores where id=$1', storeId);
+    await checkStorefrontRoutes(context, origin, store.slug, routes.filter(route=>route.key!=='/[module]').map(route=>route.url), async () => {
+      await sql("update storefronts set published=draft, published_at=now() where store_id=$1", storeId);
+    });
+  }
   if (!process.env.ONLY || process.env.REGISTRATION) {
     await checkLanding(context, origin);
     await checkRegistration(context, origin, output);
@@ -260,7 +269,7 @@ try {
     console.log(JSON.stringify(row));
     await writeFile(join(output,'results.json'),JSON.stringify(results,null,2));
   }
-  assert.ok(results.length,'No matching routes');
+  assert.ok(results.length || process.env.LINK_AUDIT,'No matching routes');
   assert.equal(results.filter(r=>r.issues.length).length,0);
   if (process.env.EDITOR_ELEMENTS) {
     const { checkEditorElements } = await import('./store-editor-interactions.mjs');
