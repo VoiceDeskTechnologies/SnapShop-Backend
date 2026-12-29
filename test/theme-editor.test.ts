@@ -78,6 +78,14 @@ describe('theme editor configuration and revisions', () => {
     for (const key of ['product:before', 'collection:after', 'cart:before']) {
       config.templates[key] = { sections: [extra] };
     }
+    config.templates['layout:search:before'] = { sections: [extra] };
+    config.templates['layout:missing:after'] = { sections: [extra] };
+    config.settings.pagePresentation = {
+      'layout:search': { scheme: 'preset:midnight-plum', width: 'narrow', intro: 'Find your next favourite' },
+    };
+    const malformedLayout = structuredClone(config);
+    malformedLayout.templates['layout:search:before'].sections[0].type = 'header';
+    expect((await t.app.inject({ method: 'PUT', url, headers, payload: { expectedVersion: version, config: malformedLayout } })).statusCode).toBe(400);
     const invalid = structuredClone(config);
     invalid.templates['cart:before'].sections[0].type = 'header';
     expect((await t.app.inject({ method: 'PUT', url, headers, payload: { expectedVersion: version, config: invalid } })).statusCode).toBe(400);
@@ -92,6 +100,10 @@ describe('theme editor configuration and revisions', () => {
     expect(published.body).not.toContain('Private design');
     expect((await t.client.query('select id from storefront_media_assets where id=$1', [asset.rows[0]!.id])).rows).toHaveLength(1);
     expect(published.json().theme.sections).toMatchObject([{ id: 'cards', settings }]);
+    expect(published.json().theme.pageLayouts).toMatchObject({
+      'layout:search:before': [extra], 'layout:missing:after': [extra],
+    });
+    expect(published.json().theme.pagePresentation).toEqual(config.settings.pagePresentation);
     expect(published.json().theme.commerceSections).toMatchObject({
       'product:before': [extra], 'collection:after': [extra], 'cart:before': [extra], 'cart:after': [],
     });

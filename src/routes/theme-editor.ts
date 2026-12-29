@@ -6,10 +6,33 @@ import type { Db } from '../db/index.js';
 import { editorStorefrontSettings } from './storefront.js';
 import { audit, requireStore } from '../tenant.js';
 
+const pageBodySection = (section: z.infer<typeof ThemeConfigurationSchema>['templates'][string]['sections'][number]) =>
+  section.type !== 'header' && section.type !== 'footer' && (section.type !== 'announcement' || section.settings.sectionZone === 'template');
+
+const pageLayoutKey = /^layout:(products|collections|search|policy(?::[a-z0-9-]{1,80})?|about|faq|shipping|checkout|missing):(before|after)$/;
+const presentationKey = /^(layout:(products|collections|search|policy(?::[a-z0-9-]{1,80})?|about|faq|shipping|checkout|missing)|cart|password|(blog|article):[a-z0-9-]+|(product|collection)(:custom:[a-zA-Z0-9_-]+)?)$/;
+const pagePresentation = z.record(z.string().regex(presentationKey), z.object({
+  scheme: z.string().max(80).optional(),
+  width: z.enum(['narrow', 'wide', 'full']).optional(),
+  spacing: z.enum(['compact', 'roomy']).optional(),
+  alignment: z.literal('center').optional(),
+  intro: z.string().max(500).optional(),
+  gallery: z.enum(['right', 'stacked']).optional(),
+  cards: z.enum(['standard', 'editorial', 'compact', '3d']).optional(),
+}).strict());
+
 function draftPatch(config: z.infer<typeof ThemeConfigurationSchema>) {
   // Older revisions only own section content. Do not reset unrelated settings on restore.
   const settings = config.settings.editorSettingsVersion === 1 ? editorStorefrontSettings.parse(config.settings) : null;
   if (settings && config.themeId !== settings.design.theme) return null;
+  const layouts = Object.entries(config.templates).filter(([key]) => pageLayoutKey.test(key));
+  z.array(z.object({
+    key: z.string(),
+    ids: z.array(z.string()).max(30).refine(ids => new Set(ids).size === ids.length, 'Section IDs must be unique'),
+    valid: z.literal(true),
+  })).parse(layouts.map(([key, template]) => ({
+    key, ids: template.sections.map(section => section.id), valid: template.sections.every(pageBodySection),
+  })));
   const studio = ThemeStudioSchema.parse(config.settings.themeStudio ?? {});
   const sharedHeader = config.sectionGroups.header?.sections;
   const sharedFooter = config.sectionGroups.footer?.sections;
@@ -30,6 +53,8 @@ function draftPatch(config: z.infer<typeof ThemeConfigurationSchema>) {
     sections: withGroups(config.templates.home?.sections ?? []),
     pageSections: Object.fromEntries(Object.entries(config.templates)
       .filter(([key]) => key.startsWith('page:')).map(([key, value]) => [key.slice(5), withGroups(value.sections)])),
+    pagePresentation: pagePresentation.parse(config.settings.pagePresentation ?? {}),
+    pageLayouts: Object.fromEntries(layouts.map(([key, value]) => [key, value.sections])),
     commerceSections: {
       ...Object.fromEntries(commerceSlots.map(slot => [slot.key, []])),
       ...Object.fromEntries(Object.entries(config.templates).filter(([key]) => resolveCommerceSlot(key)).map(([key, value]) => [key, value.sections])),

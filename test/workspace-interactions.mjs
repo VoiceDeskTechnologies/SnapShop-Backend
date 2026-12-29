@@ -10,6 +10,12 @@ export async function checkStorefrontRoutes(context, origin, slug, workspacePath
     const editorUrl = origin + '/online-store/editor';
     await page.goto(editorUrl);
     const frame = page.frameLocator('iframe[src="/theme-editor-preview"]');
+    const choose = async choice => {
+      await page.locator('.ssc-page-picker > button').click();
+      const picker = page.getByRole('listbox', { name: 'Choose storefront page' });
+      await picker.getByRole('searchbox').fill(choice);
+      await picker.getByRole('option').filter({ has: page.getByText(choice, { exact: true }) }).click();
+    };
     for (const [choice, heading] of [
       ['Products', 'Products'], ['Canvas tote', 'Canvas tote'], ['Collections', 'Collections'],
       ['Field notes', 'Field notes'], ['Shopping bag', 'Your bag'], ['Checkout', 'Payment'],
@@ -17,13 +23,34 @@ export async function checkStorefrontRoutes(context, origin, slug, workspacePath
       ['Password page', 'Opening soon'], ['404 page', 'This page is unavailable.'],
       ['Homepage', null],
     ]) {
-      await page.locator('.ssc-page-picker > button').click();
-      const picker = page.getByRole('listbox', { name: 'Choose storefront page' });
-      await picker.getByRole('searchbox').fill(choice);
-      await picker.getByRole('option').filter({ has: page.getByText(choice, { exact: true }) }).click();
+      await choose(choice);
       await frame.getByRole('heading', heading ? { name: heading } : { level: 1 }).first().waitFor({ timeout: 15000 });
       assert.equal(page.url(), editorUrl, choice + ' should stay in the editor');
     }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const panel = page.locator('#editor-panel');
+    const editAppearance = async (choice, text) => {
+      await choose(choice);
+      const design = panel.locator('details').filter({ has: page.getByText('Page design', { exact: true }) });
+      if (!(await design.getByLabel('Color scheme').isVisible())) await design.getByText('Page design', { exact: true }).click();
+      await design.getByLabel('Color scheme').selectOption('preset:midnight-plum');
+      await design.getByLabel('Content width').selectOption('narrow');
+      await design.getByLabel('Page introduction').fill(text);
+      await frame.getByText(text, { exact: true }).waitFor();
+    };
+    await editAppearance('Search', 'Find your next favourite');
+    await panel.getByRole('button', { name: 'Below page content' }).click();
+    await panel.getByRole('button', { name: 'Add section' }).click();
+    await panel.getByLabel('Search elements').fill('rich text');
+    await panel.getByRole('button', { name: 'Add to page' }).first().click();
+    await frame.getByRole('heading', { name: 'Our story' }).waitFor();
+    await editAppearance('404 page', 'Let?s find the right page');
+    await page.getByRole('button', { name: 'Publish', exact: true }).click();
+    await page.getByText('Storefront published.', { exact: true }).first().waitFor({ timeout: 20000 });
+    await page.reload();
+    await choose('Search');
+    await frame.getByText('Find your next favourite', { exact: true }).waitFor();
+    await frame.getByRole('heading', { name: 'Our story' }).waitFor();
   } finally {
     await page.close();
   }
@@ -33,6 +60,7 @@ export async function checkStorefrontRoutes(context, origin, slug, workspacePath
   const publicPaths = [
     '/', '/pricing', '/help', '/legal/terms', '/legal/privacy', '/theme-demos/fashion-snapshop',
     '/theme-demos/fashion-snapshop/products', '/theme-demos/fashion-snapshop/collections',
+    '/theme-demos/fashion-snapshop/collections/women', '/theme-demos/fashion-snapshop/collections/men',
     '/theme-demos/fashion-snapshop/cart', '/theme-demos/fashion-snapshop/shipping',
     '/theme-demos/fashion-snapshop/search?q=dress',
     ...['', '/products', '/products/canvas-tote', '/collections', '/collections/field-notes', '/cart', '/search',
@@ -54,6 +82,16 @@ export async function checkStorefrontRoutes(context, origin, slug, workspacePath
         await storefront.goto(origin + storefrontBase + path);
         await storefront.getByRole('heading', { level: 1, name: title }).waitFor({ timeout: 10000 });
       }
+      const intro = storefront.getByText('Find your next favourite', { exact: true });
+      await intro.waitFor();
+      assert.equal(await intro.locator('..').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(37, 27, 44)');
+      assert.ok(await storefront.getByRole('heading', { name: 'Our story' }).evaluate(el => {
+        const heading = document.querySelector('main h1');
+        return heading && Boolean(heading.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+      }), 'The added search section should follow the search results');
+      const missing = await storefront.goto(origin + storefrontBase + '/missing-test-url');
+      assert.equal(missing?.status(), 404);
+      await storefront.getByText('Let?s find the right page', { exact: true }).waitFor();
     } finally {
       await storefront.close();
     }
