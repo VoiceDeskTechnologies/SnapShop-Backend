@@ -256,3 +256,56 @@ export async function checkMenus(page, key) {
   }
   await page.setViewportSize({width:320,height:780});
 }
+
+
+export async function checkMerchantSettings(context, origin, zoneId, rateId, domainId) {
+  const page = await context.newPage();
+  page.setDefaultTimeout(12000);
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(origin + '/settings');
+    const name = page.getByRole('textbox', { name: 'Store name', exact: true });
+    const original = await name.inputValue();
+    await name.fill('Discard this draft');
+    const bar = page.getByLabel('Unsaved settings');
+    await bar.getByRole('button', { name: 'Discard', exact: true }).click();
+    assert.equal(await name.inputValue(), original);
+    await name.fill('Kingston Workshop');
+    await page.getByLabel('Store country or region').selectOption('JM');
+    await bar.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.getByText('Settings saved.', { exact: true }).waitFor();
+    await bar.waitFor({ state: 'hidden' });
+    await page.reload();
+    assert.equal(await name.inputValue(), 'Kingston Workshop');
+    await page.getByRole('searchbox', { name: 'Search settings' }).fill('Domains');
+    await page.getByRole('navigation', { name: 'Settings', exact: true }).getByRole('link', { name: 'Domains', exact: true }).click();
+    await page.getByRole('link', { name: /shop.example.test/ }).click();
+    await page.getByText('_snapshop-verification.shop.example.test', { exact: true }).waitFor();
+    assert.equal(new URL(page.url()).searchParams.get('domain'), domainId);
+
+    await page.goto(origin + '/settings/shipping?zone=' + zoneId);
+    await page.getByRole('link', { name: /Island delivery/ }).click();
+    await page.waitForURL(url => url.searchParams.get('rate') === rateId);
+    await page.getByLabel(/Price \(/).fill('65');
+    await bar.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.getByText('Shipping rate saved.', { exact: true }).waitFor();
+    await page.reload();
+    assert.equal(await page.getByLabel(/Price \(/).inputValue(), '65');
+    await page.goto(origin + '/settings/policies?policy=refund-policy');
+    await page.getByRole('button', { name: 'Use template' }).click();
+    await bar.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.getByRole('button', { name: 'Publish saved draft' }).waitFor();
+
+    await page.setViewportSize({ width: 320, height: 760 });
+    await page.getByRole('button', { name: 'Policies', exact: true }).click();
+    await page.getByRole('searchbox', { name: 'Search settings' }).fill('General');
+    await page.getByRole('link', { name: 'General', exact: true }).click();
+    await page.getByRole('heading', { level: 1, name: 'General', exact: true }).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.getByRole('link', { name: 'Close settings' }).click();
+    await page.waitForURL(origin + '/dashboard');
+    console.log('Merchant settings search, saves, discard, detail views and mobile navigation passed.');
+  } finally {
+    await page.close();
+  }
+}

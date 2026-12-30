@@ -1,7 +1,7 @@
 // Run with tsx after building the adjacent frontend. No cloud credentials required.
 import headings from './workspace-headings.json' with {type:'json'};
 import { chromium } from 'playwright-core';
-import { checkLanding, checkRegistration, checkMenus, checkStorefrontRoutes } from './workspace-interactions.mjs';
+import { checkMerchantSettings, checkLanding, checkRegistration, checkMenus, checkStorefrontRoutes } from './workspace-interactions.mjs';
 import { createTestDb } from './helpers.ts';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -72,7 +72,7 @@ try {
     if(new URL(req.url()).origin!==origin || req.headers()['next-router-prefetch']) return route.abort();
     return route.continue();
   });
-  const redirects = {'/admin/support/[ticketId]':'/admin/support?ticket='+ticket.id,'/settings/staff':'/settings/users','/settings/locations':'/settings/shipping?tab=locations','/settings/navigation':'/online-store/navigation','/settings/plan':'/billing-plan','/settings/payments/paypal/callback':'/settings/payments?paypalError=permission_not_granted'};
+  const redirects = {'/admin/support/[ticketId]':'/admin/support?ticket='+ticket.id,'/settings/staff':'/settings/users','/settings/navigation':'/online-store/navigation','/settings/payments/paypal/callback':'/settings/payments?paypalError=permission_not_granted'};
   const routes=[];
   for(const root of ['(app)','admin']){
     const files=await readdir(join(frontend,'src/app',root),{recursive:true});
@@ -86,6 +86,14 @@ try {
     }
   }
   assert.deepEqual(routes.map(r=>r.key).sort(),Object.keys(headings).sort());
+  if (process.env.SETTINGS_WORKSPACE) {
+    const zone = await request(base + '/shipping/zones', { name:'West region', active:false, countryCodes:['JM'], regions:['Westmoreland'] });
+    const rate = await request(base + '/shipping/zones/' + zone.id + '/rates', {
+      name:'Island delivery', rateType:'flat', priceCents:5500, minOrderCents:null, maxOrderCents:null,
+      minWeightGrams:null, maxWeightGrams:null, deliveryEstimate:'Two days', active:true,
+    });
+    await checkMerchantSettings(context, origin, zone.id, rate.id, domainId);
+  }
   if (process.env.LINK_AUDIT) {
     await sql("update collections set status='active' where id=$1", collectionId);
     await sql("insert into collection_products(store_id,collection_id,product_id) values ($1,$2,$3)", storeId, collectionId, productId);
@@ -131,7 +139,7 @@ try {
         if(key==='/settings/payments/paypal/callback'){
           assert.ok(notices.some(n=>n.includes('permission_not_granted')));
         }else if(notices.length)row.issues.push(...notices.map(n=>n.slice(0,120)));
-        if(key!=='/online-store/editor'){
+        if(key!=='/online-store/editor' && !key.startsWith('/settings')){
           const search=page.getByRole('button',{name:'Search workspace'});
           await search.click();
           const dialog=page.getByRole('dialog',{name:'Workspace search'});
@@ -269,7 +277,7 @@ try {
     console.log(JSON.stringify(row));
     await writeFile(join(output,'results.json'),JSON.stringify(results,null,2));
   }
-  assert.ok(results.length || process.env.LINK_AUDIT,'No matching routes');
+  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE,'No matching routes');
   assert.equal(results.filter(r=>r.issues.length).length,0);
   if (process.env.EDITOR_ELEMENTS) {
     const { checkEditorElements } = await import('./store-editor-interactions.mjs');

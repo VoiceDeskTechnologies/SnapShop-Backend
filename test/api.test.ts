@@ -54,6 +54,19 @@ describe('authentication', () => {
   });
 });
 
+describe('merchant billing documents', () => {
+  it('isolates billing documents and handles stores without a Stripe subscription', async () => {
+    const path = '/v1/stores/' + aliceStore + '/billing/stripe';
+    const invoices = await t.app.inject({ method: 'GET', url: path + '/invoices', headers: headers(alice) });
+    expect(invoices.statusCode).toBe(200);
+    expect(invoices.json()).toEqual({ connected: false, invoices: [], currentPeriodEnd: null });
+    const otherStore = await t.app.inject({ method: 'GET', url: path + '/invoices', headers: headers(bob) });
+    expect(otherStore.statusCode).toBe(404);
+    const portal = await t.app.inject({ method: 'POST', url: path + '/portal', headers: headers(alice) });
+    expect(portal.statusCode).toBe(409);
+  });
+});
+
 describe('multi-store tenancy', () => {
   it('lets a user create a store and become its owner with a default location and domain', async () => {
     const me = await t.app.inject({ method: 'GET', url: '/v1/me', headers: headers(alice) });

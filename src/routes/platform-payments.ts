@@ -43,6 +43,49 @@ export const platformPaymentRoutes: FastifyPluginAsync<{ db: Db }> = async (app,
     } catch (error) { req.log.error({ err:error,storeId:tenant.storeId },'Stripe subscription change failed'); return reply.code(502).send({ error:'subscription_update_failed' }); }
   });
 
+  app.get('/stores/:storeId/billing/stripe/invoices', { preHandler: requireStore(db, 'billing:manage') }, async (req, reply) => {
+    const { storeId } = req.tenant!;
+    const subscription = await db.selectFrom('platform_subscriptions')
+      .select(['stripe_subscription_id', 'stripe_customer_id', 'current_period_end'])
+      .where('store_id', '=', storeId).where('payment_provider', '=', 'stripe').executeTakeFirst();
+    if (!subscription?.stripe_subscription_id) return { connected: false, invoices: [], currentPeriodEnd: null };
+    const key = process.env.STRIPE_SECRET_KEY?.trim();
+    if (!key) return reply.code(503).send({ error: 'stripe_not_configured' });
+    try {
+      const stripe = new Stripe(key);
+      const result = await stripe.invoices.list({ subscription: subscription.stripe_subscription_id, limit: 50 });
+      return {
+        connected: true, hasMore: result.has_more, currentPeriodEnd: subscription.current_period_end,
+        portalAvailable: Boolean(subscription.stripe_customer_id),
+        invoices: result.data.map(invoice => ({
+          id: invoice.id, number: invoice.number, date: new Date(invoice.created * 1000).toISOString(),
+          currency: invoice.currency, total: invoice.total, status: invoice.status, pdf: invoice.invoice_pdf,
+        })),
+      };
+    } catch (err) {
+      req.log.warn({ err, storeId }, 'Could not list Stripe billing invoices');
+      return reply.code(502).send({ error: 'stripe_invoices_unavailable' });
+    }
+  });
+
+  app.post('/stores/:storeId/billing/stripe/portal', { preHandler: requireStore(db, 'billing:manage') }, async (req, reply) => {
+    const { storeId } = req.tenant!;
+    const subscription = await db.selectFrom('platform_subscriptions').select('stripe_customer_id')
+      .where('store_id', '=', storeId).where('payment_provider', '=', 'stripe').executeTakeFirst();
+    if (!subscription?.stripe_customer_id) return reply.code(409).send({ error: 'stripe_customer_missing' });
+    const key = process.env.STRIPE_SECRET_KEY?.trim();
+    if (!key) return reply.code(503).send({ error: 'stripe_not_configured' });
+    const webOrigin = (process.env.WEB_URL ?? 'http://localhost:3000').replace(/\/+$/, '');
+    try {
+      const stripe = new Stripe(key);
+      const session = await stripe.billingPortal.sessions.create({ customer: subscription.stripe_customer_id, return_url: webOrigin + '/settings/billing', flow_data: { type: 'payment_method_update' } });
+      return { url: session.url };
+    } catch (err) {
+      req.log.warn({ err, storeId }, 'Could not open Stripe billing portal');
+      return reply.code(502).send({ error: 'stripe_portal_unavailable' });
+    }
+  });
+
   app.get('/billing/plans', async () => {
     const plans = await db.selectFrom('platform_subscription_plans').select(['id','slug','name','monthly_price_cents','annual_price_cents','currency','features']).where('active','=',true).where('slug','!=','enterprise').orderBy('monthly_price_cents').execute();
     return { plans: plans.map((plan) => ({ ...plan, monthly_price_cents: Number(plan.monthly_price_cents), annual_price_cents: Number(plan.annual_price_cents), features: Array.isArray(plan.features) ? plan.features : [] })) };
