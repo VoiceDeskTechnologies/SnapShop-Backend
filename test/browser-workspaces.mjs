@@ -117,6 +117,78 @@ try {
     }
   }
   assert.deepEqual(routes.map(r=>r.key).sort(),Object.keys(headings).sort());
+  if (process.env.PRODUCT_TEMPLATE_WORKSPACE) {
+    const related = await request(base + '/products', { title: 'Linen shirt', priceCents: 4500, status: 'active', quantity: 5 });
+    assert.ok(related.id);
+    const installation = await sql('select id from store_app_installations where store_id=$1 and app_id=$2', storeId, app.id);
+    const reviewPath = base + '/apps/installations/' + installation.id + '/records';
+    for (const [status, title, rating] of [['published', 'Excellent tote', 4], ['pending', 'Unpublished review', 1]]) {
+      await request(reviewPath, { recordType: 'review', title, status, data: {
+        productId, customerEmail: 'private-buyer@example.test', rating, review: title + ' body',
+      } });
+    }
+    const detail = await request(base + '/products/' + productId);
+    assert.equal(detail.reviews.count, 1);
+    assert.equal(detail.reviews.average, 4);
+    const editor = await context.newPage();
+    editor.setDefaultTimeout(15000);
+    await editor.setViewportSize({ width: 1600, height: 900 });
+    try {
+      await editor.goto(origin + '/online-store/editor');
+      await editor.getByRole('button', { name: 'Homepage', exact: true }).click();
+      const picker = editor.getByRole('listbox', { name: 'Choose storefront page' });
+      await picker.waitFor();
+      assert.equal(await picker.getByRole('option', { name: /above|below/i }).count(), 0);
+      await picker.getByRole('option', { name: /Canvas tote/ }).click();
+      const preview = editor.frameLocator('iframe[title$="draft preview"]');
+      await preview.getByRole('heading', { name: 'Canvas tote', exact: true }).waitFor();
+      await preview.getByRole('heading', { name: 'Customer reviews', exact: true }).waitFor();
+      await preview.getByText('Excellent tote body', { exact: true }).waitFor();
+      assert.equal(await preview.getByText('Unpublished review body', { exact: true }).count(), 0);
+      await preview.getByRole('heading', { name: 'You may also like', exact: true }).waitFor();
+
+      const template = editor.getByRole('region', { name: 'Product template' });
+      const stars = template.locator('[data-product-block="rating"]');
+      await stars.dragTo(editor.locator('[data-product-block="title"]'));
+      await editor.waitForFunction(() => {
+        const rating = document.querySelector('[data-product-block="rating"]');
+        const title = document.querySelector('[data-product-block="title"]');
+        return Boolean(rating && title && (rating.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING));
+      });
+      const previewRating = preview.locator('.ssc-pdp-info').getByRole('img', { name: '4 out of 5 stars' });
+      await previewRating.waitFor();
+      await template.getByRole('button', { name: 'Hide Star rating', exact: true }).click();
+      await previewRating.waitFor({ state: 'detached' });
+      await template.getByRole('button', { name: 'Show Star rating', exact: true }).click();
+      await previewRating.waitFor();
+      await editor.getByRole('button', { name: 'Publish', exact: true }).click();
+      await editor.getByText('Storefront published.', { exact: true }).first().waitFor();
+      await editor.reload();
+      await editor.getByRole('button', { name: 'Homepage', exact: true }).click();
+      await editor.getByRole('option', { name: /Canvas tote/ }).click();
+      assert.equal(await editor.locator('[data-product-block="rating"]').evaluate(rating => rating.nextElementSibling?.getAttribute('data-product-block')), 'title');
+
+      const store = await sql('select slug from stores where id=$1', storeId);
+      const publicResponse = await t.app.inject({ method: 'GET', url: '/public/stores/' + store.slug + '/products/canvas-tote/reviews' });
+      assert.equal(publicResponse.statusCode, 200, publicResponse.body);
+      const publicReviews = publicResponse.json();
+      assert.equal(publicReviews.reviews.count, 1);
+      assert.ok(!JSON.stringify(publicReviews).includes('private-buyer@example.test'));
+      await editor.goto(origin + '/shop/' + store.slug + '/products/canvas-tote');
+      const info = editor.locator('.ssc-pdp-info');
+      const rating = info.getByRole('img', { name: '4 out of 5 stars' });
+      await rating.waitFor();
+      assert.ok(await rating.evaluate(element => Boolean(element.compareDocumentPosition(element.closest('.ssc-pdp-info').querySelector('h1')) & Node.DOCUMENT_POSITION_FOLLOWING)));
+      await editor.getByRole('heading', { name: 'Customer reviews', exact: true }).waitFor();
+      await editor.getByRole('heading', { name: 'You may also like', exact: true }).waitFor();
+      await editor.getByRole('link', { name: /Linen shirt/ }).click();
+      await editor.getByRole('img', { name: '0 out of 5 stars' }).first().waitFor();
+      await editor.getByText('No published reviews yet.', { exact: true }).waitFor();
+      console.log('Product template editing, review privacy, and storefront publishing passed.');
+    } finally {
+      await editor.close();
+    }
+  }
   if (process.env.CATALOG_WORKSPACE) {
     const extra = await request(base + '/products', { title: 'Linen shirt', priceCents: 4500, status: 'active', quantity: 5 });
     const catalog = await context.newPage();
@@ -397,7 +469,7 @@ try {
     console.log(JSON.stringify(row));
     await writeFile(join(output,'results.json'),JSON.stringify(results,null,2));
   }
-  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL,'No matching routes');
+  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE,'No matching routes');
   assert.equal(results.filter(r=>r.issues.length).length,0);
   if (process.env.EDITOR_ELEMENTS) {
     const { checkEditorElements } = await import('./store-editor-interactions.mjs');

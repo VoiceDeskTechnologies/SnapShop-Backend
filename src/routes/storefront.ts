@@ -3,6 +3,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import { sql } from 'kysely';
 import { z } from 'zod';
 import type { Db } from '../db/index.js';
+import { publishedProductReviews } from '../product-reviews.js';
 import { renderLiquidStorefront, THEME_CODE_STARTER, validateThemeTemplate } from '../storefront-liquid.js';
 import { canStoreOperate } from '../subscriptions/access.js';
 import { imageUploadSchema, InvalidImageError, MAX_IMAGE_BASE64, processImage } from '../image-upload.js';
@@ -483,6 +484,16 @@ export const publicStorefrontRoutes: FastifyPluginAsync<{ db: Db }> = async (app
     return reply.code(202).send({ ok: true });
   });
 
+  app.get('/public/stores/:slug/products/:handle/reviews', async (req, reply) => {
+    const { slug, handle } = z.object({ slug: z.string().regex(/^[a-z0-9-]{3,63}$/), handle: z.string().min(1).max(120) }).parse(req.params);
+    const product = await db.selectFrom('products as p').innerJoin('stores as s', 's.id', 'p.store_id')
+      .innerJoin('storefronts as f', 'f.store_id', 's.id').select(['p.id', 'p.store_id'])
+      .where('s.slug', '=', slug).where('s.status', '=', 'active').where('f.published', 'is not', null)
+      .where('p.handle', '=', handle).where('p.status', '=', 'active').executeTakeFirst();
+    if (!product || !(await canStoreOperate(db, product.store_id))) return reply.code(404).send({ error: 'not_found' });
+    return { reviews: await publishedProductReviews(db, product.store_id, product.id) };
+  });
+
   app.get('/public/stores/:slug/products/:handle/assets/:assetId', async (req, reply) => {
     const { slug, handle, assetId } = z.object({ slug: z.string().regex(/^[a-z0-9-]{3,63}$/), handle: z.string().max(120).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), assetId: z.string().uuid() }).parse(req.params);
     const asset = await sql<{ object_key: string }>`select a.object_key from product_assets a
@@ -608,6 +619,11 @@ export const publicStorefrontRoutes: FastifyPluginAsync<{ db: Db }> = async (app
       .innerJoin('platform_apps as app', 'app.id', 'installation.app_id').select('installation.id')
       .where('installation.store_id', '=', found.id).where('installation.status', '=', 'installed')
       .where('installation.uninstalled_at', 'is', null).where('app.slug', '=', 'wishlist').executeTakeFirst();
+    const installedReviews = await db.selectFrom('store_app_installations as installation')
+      .innerJoin('platform_apps as app', 'app.id', 'installation.app_id').select('installation.id')
+      .where('installation.store_id', '=', found.id).where('installation.status', '=', 'installed')
+      .where('installation.uninstalled_at', 'is', null).where('app.slug', '=', 'snap-reviews').executeTakeFirst();
+    publishedTheme.reviewsAvailable = Boolean(installedReviews);
     const embeds = z.array(z.object({ appId: z.string(), enabled: z.boolean() })).safeParse(publishedTheme.themeAppEmbeds ?? []);
     publishedTheme.wishlistAvailable = Boolean(installedWishlist);
     publishedTheme.wishlistEmbed = Boolean(installedWishlist && embeds.success && embeds.data.some(item => item.appId === 'wishlist' && item.enabled));

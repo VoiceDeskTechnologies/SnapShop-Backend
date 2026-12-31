@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { Db } from '../db/index.js';
 import { imageUploadSchema, InvalidImageError, MAX_IMAGE_BASE64, processImage } from '../image-upload.js';
 import { audit, requireStore } from '../tenant.js';
+import { publishedProductReviews } from '../product-reviews.js';
 import { CreditGateError, refundCredits, reserveCredits, settleCredits } from '../ai/credits.js';
 import { getAIUnavailableReason, readAIConfig } from '../ai/config.js';
 import { AIConfigurationError, createAIProvider } from '../ai/provider-factory.js';
@@ -166,7 +167,7 @@ export const productRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db })
       catch (error) { req.log.warn({ err: error, assetId: asset.id }, 'Could not create product asset preview link'); }
       return row;
     }));
-    return { product, variants: variants.rows, images: images.rows, assets: assetRows };
+    return { product, variants: variants.rows, images: images.rows, assets: assetRows, reviews: await publishedProductReviews(db, storeId, product.id) };
   });
 
   app.post('/stores/:storeId/products/:productId/assets/upload-url', { preHandler: requireStore(db, 'products:write') }, async (req, reply) => {

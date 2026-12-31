@@ -19,6 +19,10 @@ const pagePresentation = z.record(z.string().regex(presentationKey), z.object({
   intro: z.string().max(500).optional(),
   gallery: z.enum(['right', 'stacked']).optional(),
   cards: z.enum(['standard', 'editorial', 'compact', '3d']).optional(),
+  productBlocks: z.array(z.object({
+    id: z.enum(['browse', 'vendor', 'title', 'rating', 'price', 'options', 'inventory', 'quantity', 'purchase', 'description', 'tags', 'delivery', 'reviews', 'recommendations']),
+    enabled: z.boolean(),
+  }).strict()).max(14).refine(blocks => new Set(blocks.map(block => block.id)).size === blocks.length).optional(),
 }).strict());
 
 function draftPatch(config: z.infer<typeof ThemeConfigurationSchema>) {
@@ -101,7 +105,7 @@ export const themeEditorRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { d
       config: loaded.configuration,
       storefrontApps: await db.selectFrom('store_app_installations as installation').innerJoin('platform_apps as app', 'app.id', 'installation.app_id')
         .select('app.slug').where('installation.store_id', '=', storeId).where('installation.status', '=', 'installed')
-        .where('installation.uninstalled_at', 'is', null).where('app.slug', '=', 'wishlist').execute().then(items => items.map(item => item.slug)),
+        .where('installation.uninstalled_at', 'is', null).where('app.slug', 'in', ['wishlist', 'snap-reviews']).execute().then(items => items.map(item => item.slug)),
       version: Number(loaded.row.version),
       publishedVersion: loaded.row.published_version === null ? null : Number(loaded.row.published_version),
       publishedAt: loaded.row.published_at,
