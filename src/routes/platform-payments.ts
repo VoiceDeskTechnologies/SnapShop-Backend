@@ -20,7 +20,7 @@ export const platformPaymentRoutes: FastifyPluginAsync<{ db: Db }> = async (app,
     const base = (process.env.WEB_URL ?? 'http://localhost:3000').replace(/\/$/,'');
     const stripe = new Stripe(key);
     try {
-      const session = await stripe.checkout.sessions.create({ mode:'subscription', line_items:[{ quantity:1, price_data:{ currency:plan.currency.trim().toLowerCase(), unit_amount:cents, recurring:{ interval:interval==='annual'?'year':'month' }, product_data:{ name:`SnapShop ${plan.name} plan` } } }],
+      const session = await stripe.checkout.sessions.create({ mode:'subscription', line_items:[{ quantity:1, price_data:{ currency:plan.currency.trim().toLowerCase(), unit_amount:cents, recurring:{ interval:interval==='annual'?'year':'month' }, product_data:{ name:`KwikPages ${plan.name} plan` } } }],
         client_reference_id:tenant.storeId, metadata:{ store_id:tenant.storeId,plan_id:plan.id,billing_interval:interval }, subscription_data:{ metadata:{ store_id:tenant.storeId,plan_id:plan.id,billing_interval:interval } },
         success_url:`${base}/billing-plan?billing=success&session_id={CHECKOUT_SESSION_ID}`, cancel_url:`${base}/billing-plan?billing=cancelled` });
       if (!session.url) return reply.code(502).send({ error:'stripe_checkout_url_missing' });

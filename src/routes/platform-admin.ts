@@ -333,7 +333,7 @@ export const platformAdminRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
 
   app.get('/platform/apps', { preHandler: requirePlatformPermission(db, 'platform.apps.view') }, async () => ({ apps: await db.selectFrom('platform_apps').selectAll().orderBy('name').execute() }));
   app.post('/platform/apps', { preHandler: requirePlatformPermission(db, 'platform.apps.manage') }, async (req, reply) => {
-    const body = z.object({ slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), name: z.string().trim().min(1).max(120), description: z.string().max(3000).default(''), category: z.string().trim().min(1).max(80).default('General'), developer: z.string().trim().min(1).max(120).default('SnapShop'), version: z.string().max(40).nullable().default(null), status: z.enum(['draft','published','archived']).default('draft') }).parse(req.body);
+    const body = z.object({ slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), name: z.string().trim().min(1).max(120), description: z.string().max(3000).default(''), category: z.string().trim().min(1).max(80).default('General'), developer: z.string().trim().min(1).max(120).default('KwikPages'), version: z.string().max(40).nullable().default(null), status: z.enum(['draft','published','archived']).default('draft') }).parse(req.body);
     const appRecord = await db.insertInto('platform_apps').values(body).returningAll().executeTakeFirstOrThrow();
     await platformAudit(db, req, 'app.create', 'platform_app', appRecord.id, { slug: body.slug });
     return reply.code(201).send({ app: appRecord });

@@ -27,7 +27,7 @@ describe('store notification templates', () => {
     expect((await t.app.inject({ method: 'PUT', url: `${base}/order_confirmation`, headers: auth(owner), payload: { subject: 'No', previewText: '', enabled: true, content: [{ id: 'bad', type: 'script', text: 'alert(1)' }] } })).statusCode).toBe(400);
   });
 
-  it('restores the SnapShop default by deleting only this store’s override', async () => {
+  it('restores the KwikPages default by deleting only this store’s override', async () => {
     const url = `/v1/stores/${storeId}/notification-templates/order_confirmation`;
     await t.app.inject({ method: 'PUT', url, headers: auth(owner), payload: { subject: 'Custom', previewText: '', content: [], enabled: false } });
     expect((await t.app.inject({ method: 'DELETE', url, headers: auth(owner) })).statusCode).toBe(204);

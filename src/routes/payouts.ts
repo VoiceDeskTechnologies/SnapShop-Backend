@@ -79,7 +79,7 @@ export const payoutRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db }) 
     const storeId = req.tenant!.storeId;
     if (!await requireSnapPayments(db, storeId, reply)) return;
     const provider = getSnapPaymentsPayoutProvider();
-    if (!provider?.capabilities.manualPayouts) return reply.code(503).send({ error: 'payout_provider_unavailable', message: 'Payout requests are disabled until Snap Payments has an approved payout provider.' });
+    if (!provider?.capabilities.manualPayouts) return reply.code(503).send({ error: 'payout_provider_unavailable', message: 'Payout requests are disabled until KwikPay has an approved payout provider.' });
     const body = z.object({ amountCents: z.number().int().positive(), currency: z.string().regex(/^[A-Z]{3}$/), destinationId: z.string().uuid(), idempotencyKey: z.string().min(16).max(200) }).parse(req.body);
     // Implementations must reserve available ledger funds under a row lock before invoking the provider.
     const tenant = req.tenant!;

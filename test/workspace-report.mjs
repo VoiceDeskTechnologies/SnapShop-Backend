@@ -38,7 +38,7 @@ for (const {key, heading, issues, saved} of results) {
 }
 const passed = results.filter(r => !r.issues.length).length;
 const html = `<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>SnapShop workspace checks</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>KwikPages workspace checks</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f7f6f3;color:#272421;font:16px/1.5 system-ui}
 header{padding:32px 5%;background:#262321;color:#fff}b{color:#ffa07a}h1{font-size:clamp(28px,4vw,54px);letter-spacing:-.045em;line-height:1.06;margin:18px 0}

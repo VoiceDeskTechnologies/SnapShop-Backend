@@ -60,7 +60,7 @@ try {
   });
   for(let n=0;n<100;n++){
     assert.equal(next.exitCode,null);
-    if(await fetch(origin+'/icon.svg').catch(()=>false)) break;
+    if(await fetch(origin+'/icon.png').catch(()=>false)) break;
     await pause(150);
   }
   browser = await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,args:['--no-proxy-server']});
@@ -72,6 +72,37 @@ try {
     if(new URL(req.url()).origin!==origin || req.headers()['next-router-prefetch']) return route.abort();
     return route.continue();
   });
+  if (process.env.BRAND_WORKSPACE) {
+    const landing = await browser.newPage();
+    try {
+      const favicon = await landing.request.get(origin + '/icon.png');
+      assert.equal(favicon.status(), 200);
+      assert.match(favicon.headers()['content-type'], /^image\/png/);
+      assert.equal((await favicon.body()).readUInt8(25), 6, 'PNG icon must have an alpha channel');
+      await landing.goto(origin + '/');
+      assert.match(await landing.title(), /KwikPages/);
+      const logo = landing.locator('header').getByRole('img', { name: 'KwikPages', exact: true }).first();
+      await logo.waitFor();
+      assert.ok(await logo.evaluate(async image => {
+        await image.decode();
+        return image.naturalWidth > 0;
+      }));
+      assert.ok(await landing.locator('link[rel="icon"][href^="/icon.png"]').count());
+    } finally {
+      await landing.close();
+    }
+
+    const payments = await context.newPage();
+    try {
+      await payments.goto(origin + '/settings/payments');
+      await payments.getByRole('heading', { name: 'KwikPay', exact: true }).waitFor();
+    } finally {
+      await payments.close();
+    }
+    assert.equal((await sql('select developer from themes where id=$1', themeId)).developer, 'KwikPages');
+    assert.equal((await sql('select developer from platform_apps where slug=$1', appSlug)).developer, 'KwikPages');
+    console.log('KwikPages wordmark, transparent favicon, KwikPay settings and migrated catalog branding passed.');
+  }
   const redirects = {'/admin/support/[ticketId]':'/admin/support?ticket='+ticket.id,'/settings/staff':'/settings/users','/settings/navigation':'/online-store/navigation','/settings/payments/paypal/callback':'/settings/payments?paypalError=permission_not_granted'};
   const routes=[];
   for(const root of ['(app)','admin']){

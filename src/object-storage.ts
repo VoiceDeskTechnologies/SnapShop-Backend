@@ -29,7 +29,7 @@ export function createSupabaseStorage(url: string, key: string, bucketName: stri
   function requirePrivateBucket() {
     check ??= client.getBucket(bucketName).then(({ data, error }) => {
       if (error) throw error;
-      if (data.public) throw new Error('SnapShop Storage requires a private Supabase bucket.');
+      if (data.public) throw new Error('KwikPages Storage requires a private Supabase bucket.');
     }).catch((error: unknown) => {
       check = undefined;
       throw error;

@@ -72,7 +72,7 @@
   "/admin": "Platform overview",
   "/admin/payouts": "Finance / Payouts",
   "/admin/security": "Security & Activity",
-  "/admin/settings": "Platform Settings",
+  "/admin/settings": "Platform settings",
   "/admin/stores/[storeId]": "Kingston Design Collective",
   "/admin/subscriptions": "Subscriptions",
   "/admin/support/[ticketId]": "Support / All tickets(1)",

@@ -40,7 +40,7 @@ export const observabilityRoutes: FastifyPluginAsync<{ db: Db; ingestSecret?: st
       request_id: event.eventId, severity: 'error', source: store ? 'storefront' : 'frontend', store_id: store?.id ?? null,
       store_name: store?.name ?? null, store_slug: store?.slug ?? null, merchant_email: store?.merchant_email ?? null,
       method: event.method, route: event.route, status_code: null, error_code: errorCode,
-      message: message.slice(0,1000), suggested_fix: 'Inspect the Next.js or browser error details and stack trace; reproduce the route in staging and fix the first SnapShop frame in the stack.',
+      message: message.slice(0,1000), suggested_fix: 'Inspect the Next.js or browser error details and stack trace; reproduce the route in staging and fix the first KwikPages frame in the stack.',
       stack_trace: event.stack ? scrub(event.stack).slice(0,12000) : null, environment: process.env.NODE_ENV ?? 'unknown',
     }).execute();
     return reply.code(202).send({ accepted: true, eventId: event.eventId });

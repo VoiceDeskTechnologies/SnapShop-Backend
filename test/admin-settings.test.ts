@@ -83,7 +83,7 @@ describe('platform announcement presentation and decor', () => {
     }).execute();
     const headers = auth(admin);
     const notice = {
-      title: 'Independence greetings', message: 'Celebrate with SnapShop', kind: 'success',
+      title: 'Independence greetings', message: 'Celebrate with KwikPages', kind: 'success',
       audience: 'selected_merchants', targetIds: [owner], startsAt: '2025-01-01T00:00:00Z',
       expiresAt: null, active: true, dismissible: true, presentation: design,
     };
