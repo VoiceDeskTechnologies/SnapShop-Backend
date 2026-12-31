@@ -143,7 +143,7 @@ try {
       await catalog.getByRole('button', { name: 'Manage variants', exact: true }).click();
       await catalog.getByRole('button', { name: 'Add option', exact: true }).click();
       await catalog.getByRole('textbox', { name: 'Option name', exact: true }).fill('Color');
-      await catalog.getByRole('textbox', { name: 'Option values', exact: true }).fill('Black, White');
+      await catalog.getByRole('textbox', { name: 'Option values', exact: true }).fill('Black, White, Navy');
       await catalog.getByRole('button', { name: 'Generate variants', exact: true }).click();
       await catalog.getByRole('combobox', { name: 'Group by' }).selectOption('Color');
       await catalog.getByRole('searchbox', { name: 'Search variants' }).fill('White');
@@ -158,7 +158,37 @@ try {
       assert.equal(Number(product.variants.find(variant => variant.options.Color === 'White')?.price_cents), 4250);
       assert.equal(Number(product.variants.find(variant => variant.options.Color === 'Black')?.price_cents), 2900);
       if (process.env.CAPTURE) await catalog.screenshot({ path: join(output, 'variants-desktop.png') });
-      console.log('Collection search, persisted product order, and filtered variant bulk editing passed.');
+      const selectAll = catalog.getByRole('checkbox', { name: 'Select visible variants' });
+      const deleteVariants = catalog.getByRole('button', { name: 'Delete selected', exact: true });
+      await selectAll.check();
+      assert.equal(await deleteVariants.isDisabled(), true);
+      await selectAll.uncheck();
+      await catalog.getByRole('checkbox', { name: 'Select White', exact: true }).check();
+      await catalog.getByRole('checkbox', { name: 'Select Navy', exact: true }).check();
+      await deleteVariants.click();
+      assert.equal(await catalog.getByRole('checkbox', { name: 'Select White', exact: true }).count(), 0);
+      await Promise.all([
+        catalog.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname === '/products/' + productId),
+        catalog.getByRole('button', { name: 'Save', exact: true }).click(),
+      ]);
+      const saved = await request(base + '/products/' + productId);
+      assert.deepEqual(saved.variants.map(variant => variant.options.Color), ['Black']);
+
+      const disposable = await request(base + '/products', { title: 'Temporary listing', priceCents: 100, status: 'draft' });
+      await catalog.goto(origin + '/products');
+      const row = catalog.getByRole('row').filter({ hasText: 'Temporary listing' });
+      const deleteProduct = row.getByRole('button', { name: 'Delete Temporary listing', exact: true });
+      await deleteProduct.locator('svg').waitFor();
+      assert.equal(await row.getByText(/^(Manage|Add) image$/).count(), 0);
+      assert.equal(await deleteProduct.locator('svg').count(), 1);
+      catalog.once('dialog', dialog => dialog.dismiss());
+      await deleteProduct.click();
+      await row.waitFor();
+      catalog.once('dialog', dialog => dialog.accept());
+      await deleteProduct.click();
+      await row.waitFor({ state: 'detached' });
+      assert.equal(await sql('select id from products where id=$1', disposable.id), undefined);
+      console.log('Catalog edits, bulk variant removal, and product trash controls passed.');
     } finally {
       await catalog.close();
     }
