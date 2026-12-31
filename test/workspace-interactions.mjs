@@ -330,41 +330,47 @@ export async function checkMerchantSettings(context, origin, zoneId, rateId, dom
   }
 }
 
-export async function checkWorkspaceScrolling(context, origin) {
+export async function checkResultsScrolling(context, origin) {
   const page = await context.newPage();
   page.setDefaultTimeout(12000);
   try {
+    const views = [
+      { path: '/admin/security?tab=errors', name: 'Errors and warnings results' },
+      { path: '/products', name: /Products table/ },
+    ];
     for (const width of [390, 1440]) {
-      for (const path of ['/products/new', '/admin/settings?tab=appearance']) {
+      for (const { path, name } of views) {
         await page.setViewportSize({ width, height: 640 });
         await page.goto(origin + path);
-        const content = page.locator('main.workspace-content');
-        const header = page.locator('.workspace-column > header, .workspace-column > .settings-hide-shell > header');
-        await content.getByRole('heading', { level: 1 }).waitFor();
-        const initialHeader = await header.boundingBox();
-        const panel = await content.boundingBox();
-        assert.ok(panel.y + panel.height <= 641, 'Workspace panel must fit the viewport');
-        assert.ok(await content.evaluate(element => element.scrollHeight > element.clientHeight), 'Expected a long workspace view');
+        const panel = page.getByRole('region', { name });
+        await panel.scrollIntoViewIfNeeded();
+        const frame = await panel.boundingBox();
+        const element = await panel.elementHandle();
+        assert.ok(frame.height <= 360, 'The results panel must cap its height');
+        assert.ok(await panel.evaluate(node => node.scrollHeight > node.clientHeight), 'Expected long results');
+        const pageOffset = await page.evaluate(() => window.scrollY);
+        await page.mouse.move(frame.x + frame.width / 2, frame.y + frame.height / 2);
+        await page.mouse.wheel(0, 160);
+        await page.waitForFunction(node => node.scrollTop > 0, element);
+        assert.equal(await page.evaluate(() => window.scrollY), pageOffset);
 
-        await page.mouse.move(panel.x + panel.width / 2, panel.y + panel.height / 2);
-        await page.mouse.wheel(0, 480);
-        await page.waitForFunction(() => document.querySelector('.workspace-content').scrollTop > 0);
-        assert.equal(await page.evaluate(() => window.scrollY), 0);
-        assert.deepEqual(await header.boundingBox(), initialHeader);
-
-        await page.mouse.wheel(0, -1500);
-        await page.waitForFunction(() => document.querySelector('.workspace-content').scrollTop === 0);
-        await content.focus();
+        await panel.focus();
         await page.keyboard.press('End');
-        await page.waitForFunction(() => {
-          const content = document.querySelector('.workspace-content');
-          return content.scrollHeight - content.clientHeight - content.scrollTop < 2;
-        });
+        await page.waitForFunction(node => node.scrollHeight - node.clientHeight - node.scrollTop < 2, element);
         await page.keyboard.press('Home');
-        await page.waitForFunction(() => document.querySelector('.workspace-content').scrollTop === 0);
+        await page.waitForFunction(node => node.scrollTop === 0, element);
+        await element.dispose();
+
+        if (path.includes('tab=errors')) {
+          await panel.locator('summary').first().click();
+          await panel.getByText('Suggested fix', { exact: true }).first().waitFor();
+          assert.equal((await panel.boundingBox()).height, frame.height);
+          await page.getByRole('button', { name: 'Filter', exact: true }).waitFor();
+          await page.getByRole('link', { name: 'Next', exact: true }).waitFor();
+        }
       }
     }
-    console.log('Merchant and admin workspace panels scroll in both directions by mouse and keyboard.');
+    console.log('Errors & Warnings and the product table scroll within their results panels.');
   } finally {
     await page.close();
   }

@@ -1,7 +1,7 @@
 // Run with tsx after building the adjacent frontend. No cloud credentials required.
 import headings from './workspace-headings.json' with {type:'json'};
 import { chromium } from 'playwright-core';
-import { checkMerchantSettings, checkWorkspaceScrolling, checkLanding, checkRegistration, checkMenus, checkStorefrontRoutes } from './workspace-interactions.mjs';
+import { checkMerchantSettings, checkResultsScrolling, checkLanding, checkRegistration, checkMenus, checkStorefrontRoutes } from './workspace-interactions.mjs';
 import { createTestDb } from './helpers.ts';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -163,7 +163,11 @@ try {
       await catalog.close();
     }
   }
-  if (process.env.WORKSPACE_SCROLL) await checkWorkspaceScrolling(context, origin);
+  if (process.env.WORKSPACE_SCROLL) {
+    await sql("insert into platform_error_logs (severity,source,method,route,message,suggested_fix) select 'error','platform','GET','/test','Seed error ' || i,'Check the test fixture' from generate_series(1,120) as i");
+    await sql("insert into products (store_id,title,handle,status) select $1,'Fixture product ' || i,'fixture-product-' || i,'active' from generate_series(1,25) as i", storeId);
+    await checkResultsScrolling(context, origin);
+  }
   if (process.env.SETTINGS_WORKSPACE) {
     const zone = await request(base + '/shipping/zones', { name:'West region', active:false, countryCodes:['JM'], regions:['Westmoreland'] });
     const rate = await request(base + '/shipping/zones/' + zone.id + '/rates', {
