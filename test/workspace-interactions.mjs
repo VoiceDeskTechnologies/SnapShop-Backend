@@ -329,3 +329,43 @@ export async function checkMerchantSettings(context, origin, zoneId, rateId, dom
     await page.close();
   }
 }
+
+export async function checkWorkspaceScrolling(context, origin) {
+  const page = await context.newPage();
+  page.setDefaultTimeout(12000);
+  try {
+    for (const width of [390, 1440]) {
+      for (const path of ['/products/new', '/admin/settings?tab=appearance']) {
+        await page.setViewportSize({ width, height: 640 });
+        await page.goto(origin + path);
+        const content = page.locator('main.workspace-content');
+        const header = page.locator('.workspace-column > header, .workspace-column > .settings-hide-shell > header');
+        await content.getByRole('heading', { level: 1 }).waitFor();
+        const initialHeader = await header.boundingBox();
+        const panel = await content.boundingBox();
+        assert.ok(panel.y + panel.height <= 641, 'Workspace panel must fit the viewport');
+        assert.ok(await content.evaluate(element => element.scrollHeight > element.clientHeight), 'Expected a long workspace view');
+
+        await page.mouse.move(panel.x + panel.width / 2, panel.y + panel.height / 2);
+        await page.mouse.wheel(0, 480);
+        await page.waitForFunction(() => document.querySelector('.workspace-content').scrollTop > 0);
+        assert.equal(await page.evaluate(() => window.scrollY), 0);
+        assert.deepEqual(await header.boundingBox(), initialHeader);
+
+        await page.mouse.wheel(0, -1500);
+        await page.waitForFunction(() => document.querySelector('.workspace-content').scrollTop === 0);
+        await content.focus();
+        await page.keyboard.press('End');
+        await page.waitForFunction(() => {
+          const content = document.querySelector('.workspace-content');
+          return content.scrollHeight - content.clientHeight - content.scrollTop < 2;
+        });
+        await page.keyboard.press('Home');
+        await page.waitForFunction(() => document.querySelector('.workspace-content').scrollTop === 0);
+      }
+    }
+    console.log('Merchant and admin workspace panels scroll in both directions by mouse and keyboard.');
+  } finally {
+    await page.close();
+  }
+}

@@ -1,7 +1,7 @@
 // Run with tsx after building the adjacent frontend. No cloud credentials required.
 import headings from './workspace-headings.json' with {type:'json'};
 import { chromium } from 'playwright-core';
-import { checkMerchantSettings, checkLanding, checkRegistration, checkMenus, checkStorefrontRoutes } from './workspace-interactions.mjs';
+import { checkMerchantSettings, checkWorkspaceScrolling, checkLanding, checkRegistration, checkMenus, checkStorefrontRoutes } from './workspace-interactions.mjs';
 import { createTestDb } from './helpers.ts';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -163,6 +163,7 @@ try {
       await catalog.close();
     }
   }
+  if (process.env.WORKSPACE_SCROLL) await checkWorkspaceScrolling(context, origin);
   if (process.env.SETTINGS_WORKSPACE) {
     const zone = await request(base + '/shipping/zones', { name:'West region', active:false, countryCodes:['JM'], regions:['Westmoreland'] });
     const rate = await request(base + '/shipping/zones/' + zone.id + '/rates', {
@@ -362,7 +363,7 @@ try {
     console.log(JSON.stringify(row));
     await writeFile(join(output,'results.json'),JSON.stringify(results,null,2));
   }
-  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE,'No matching routes');
+  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL,'No matching routes');
   assert.equal(results.filter(r=>r.issues.length).length,0);
   if (process.env.EDITOR_ELEMENTS) {
     const { checkEditorElements } = await import('./store-editor-interactions.mjs');
