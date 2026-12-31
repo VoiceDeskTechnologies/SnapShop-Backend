@@ -297,7 +297,27 @@ export async function checkMerchantSettings(context, origin, zoneId, rateId, dom
     await page.getByRole('button', { name: 'Publish saved draft' }).waitFor();
 
     await page.setViewportSize({ width: 320, height: 760 });
-    await page.getByRole('button', { name: 'Policies', exact: true }).click();
+    const rail = page.getByRole('navigation', { name: 'Settings', exact: true });
+    await rail.getByRole('link', { name: 'Policies', exact: true }).waitFor();
+    await page.waitForFunction(() => document.querySelector('nav[aria-label="Settings"]').scrollLeft > 0);
+    assert.ok(await rail.evaluate(element => element.scrollWidth > element.clientWidth));
+    assert.equal(await rail.getByRole('link', { name: 'Policies', exact: true }).getAttribute('aria-current'), 'page');
+    await rail.evaluate(element => { element.scrollLeft = 0; });
+    await rail.scrollIntoViewIfNeeded();
+    const railBox = await rail.boundingBox();
+    const session = await context.newCDPSession(page);
+    try {
+      const y = Math.round(railBox.y + 20);
+      const start = Math.round(railBox.x + railBox.width - 25);
+      await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: start, y }] });
+      for (const offset of [35, 75, 125, 175]) {
+        await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: start - offset, y }] });
+      }
+      await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await page.waitForFunction(() => document.querySelector('nav[aria-label="Settings"]').scrollLeft > 0);
+    } finally {
+      await session.detach();
+    }
     await page.getByRole('searchbox', { name: 'Search settings' }).fill('General');
     await page.getByRole('link', { name: 'General', exact: true }).click();
     await page.getByRole('heading', { level: 1, name: 'General', exact: true }).waitFor();
