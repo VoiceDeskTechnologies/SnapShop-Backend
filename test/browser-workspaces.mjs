@@ -86,6 +86,52 @@ try {
     }
   }
   assert.deepEqual(routes.map(r=>r.key).sort(),Object.keys(headings).sort());
+  if (process.env.CATALOG_WORKSPACE) {
+    const extra = await request(base + '/products', { title: 'Linen shirt', priceCents: 4500, status: 'active', quantity: 5 });
+    const catalog = await context.newPage();
+    await catalog.setViewportSize({ width: 1440, height: 900 });
+    catalog.setDefaultTimeout(12000);
+    try {
+      await catalog.goto(origin + '/collections');
+      const collectionSearch = catalog.getByRole('searchbox', { name: 'Search collections' });
+      await collectionSearch.fill('unknown collection');
+      await catalog.getByText('No collections found', { exact: true }).waitFor();
+      await collectionSearch.fill('Field notes');
+      await catalog.getByRole('link', { name: 'Field notes', exact: true }).click();
+      await catalog.getByText('Browse products', { exact: true }).click();
+      await catalog.getByRole('checkbox', { name: 'Canvas tote', exact: true }).check();
+      await catalog.getByRole('checkbox', { name: 'Linen shirt', exact: true }).check();
+      await catalog.getByRole('button', { name: 'Move Linen shirt up', exact: true }).click();
+      await catalog.getByRole('button', { name: 'Save collection', exact: true }).click();
+      await catalog.getByText('Collection saved.', { exact: true }).waitFor();
+      const collection = await request(base + '/collections/' + collectionId);
+      assert.deepEqual(collection.products.map(product => product.id), [extra.id, productId]);
+      if (process.env.CAPTURE) await catalog.screenshot({ path: join(output, 'collection-desktop.png') });
+
+      await catalog.goto(origin + '/products/' + productId);
+      await catalog.getByRole('button', { name: 'Manage variants', exact: true }).click();
+      await catalog.getByRole('button', { name: 'Add option', exact: true }).click();
+      await catalog.getByRole('textbox', { name: 'Option name', exact: true }).fill('Color');
+      await catalog.getByRole('textbox', { name: 'Option values', exact: true }).fill('Black, White');
+      await catalog.getByRole('button', { name: 'Generate variants', exact: true }).click();
+      await catalog.getByRole('combobox', { name: 'Group by' }).selectOption('Color');
+      await catalog.getByRole('searchbox', { name: 'Search variants' }).fill('White');
+      await catalog.getByRole('checkbox', { name: 'Select visible variants' }).check();
+      await catalog.getByRole('button', { name: 'Bulk edit', exact: true }).click();
+      await catalog.getByRole('spinbutton', { name: 'New value', exact: true }).fill('42.50');
+      await catalog.getByRole('button', { name: 'Apply to 1', exact: true }).click();
+      await catalog.getByRole('searchbox', { name: 'Search variants' }).fill('');
+      await catalog.getByRole('button', { name: 'Save', exact: true }).click();
+      await catalog.getByText('Product saved.', { exact: true }).waitFor();
+      const product = await request(base + '/products/' + productId);
+      assert.equal(Number(product.variants.find(variant => variant.options.Color === 'White')?.price_cents), 4250);
+      assert.equal(Number(product.variants.find(variant => variant.options.Color === 'Black')?.price_cents), 2900);
+      if (process.env.CAPTURE) await catalog.screenshot({ path: join(output, 'variants-desktop.png') });
+      console.log('Collection search, persisted product order, and filtered variant bulk editing passed.');
+    } finally {
+      await catalog.close();
+    }
+  }
   if (process.env.SETTINGS_WORKSPACE) {
     const zone = await request(base + '/shipping/zones', { name:'West region', active:false, countryCodes:['JM'], regions:['Westmoreland'] });
     const rate = await request(base + '/shipping/zones/' + zone.id + '/rates', {
@@ -140,14 +186,22 @@ try {
           assert.ok(notices.some(n=>n.includes('permission_not_granted')));
         }else if(notices.length)row.issues.push(...notices.map(n=>n.slice(0,120)));
         if(key!=='/online-store/editor' && !key.startsWith('/settings')){
-          const search=page.getByRole('button',{name:'Search workspace'});
-          await search.click();
-          const dialog=page.getByRole('dialog',{name:'Workspace search'});
           const admin=key.startsWith('/admin');
-          await dialog.getByRole('searchbox').fill(admin?'Merchants':'Orders');
-          await dialog.locator(admin?'a[href="/admin/merchants"]':'a[href="/orders"]').waitFor();
-          await dialog.getByRole('button',{name:'Close search'}).click();
-          await dialog.waitFor({state:'hidden'});
+          if (admin) {
+            await page.getByRole('button',{name:'Search workspace'}).click();
+            const dialog=page.getByRole('dialog',{name:'Workspace search'});
+            await dialog.getByRole('searchbox').fill('Merchants');
+            await dialog.locator('a[href="/admin/merchants"]').waitFor();
+            await dialog.getByRole('button',{name:'Close search'}).click();
+            await dialog.waitFor({state:'hidden'});
+          } else {
+            const search=page.getByRole('combobox',{name:'Search workspace'});
+            await search.fill('Orders');
+            const suggestions=page.getByRole('listbox',{name:'Search suggestions'});
+            await suggestions.locator('a[href="/orders"]').waitFor();
+            await search.press('Escape');
+            await suggestions.waitFor({state:'hidden'});
+          }
           const menu=page.getByRole('button',{name:admin?'Open admin navigation menu':'Open main navigation menu'});
           const panel=page.locator('[id="'+await menu.getAttribute('aria-controls')+'"]');
           await menu.click();
