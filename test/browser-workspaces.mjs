@@ -372,6 +372,13 @@ try {
       assert.equal(publicResponse.statusCode, 200, publicResponse.body);
       const publicReviews = publicResponse.json();
       assert.equal(publicReviews.reviews.count, 1);
+      const publishedStore = await t.app.inject({ method: 'GET', url: '/public/stores/' + store.slug });
+      const presentation = publishedStore.json().theme.pagePresentation.product;
+      assert.equal(presentation.productStyles, undefined);
+      const mainSection = presentation.productTemplate.sections.layout;
+      assert.equal(mainSection.blocks.title.settings.fontSize, 48);
+      assert.equal(mainSection.blocks.accordion.settings.source, 'metafield.product.custom.fabric_care');
+      assert.ok(mainSection.block_order.indexOf('rating') < mainSection.block_order.indexOf('title'));
       assert.ok(!JSON.stringify(publicReviews).includes('private-buyer@example.test'));
       await editor.goto(origin + '/shop/' + store.slug + '/products/canvas-tote');
       assert.deepEqual(await editor.getByRole('heading', { name: 'Canvas tote', exact: true }).evaluate(titleDesign), expectedTitleDesign);

@@ -109,6 +109,33 @@ describe('theme editor configuration and revisions', () => {
     });
   });
 
+  it('validates and publishes a native product tree with stable instance IDs', async () => {
+    const headers = auth(alice);
+    const created = await t.app.inject({ method: 'POST', url: '/v1/stores', headers, payload: { name: 'Native Product Tree' } });
+    const base = '/v1/stores/' + created.json().id;
+    const url = base + '/theme-editor/config';
+    const { config, version } = (await t.app.inject({ method: 'GET', url, headers })).json();
+    const tree = {
+      order: ['main-product', 'related-1'],
+      sections: {
+        'main-product': { type: 'product-information', settings: { mediaWidth: '65' }, block_order: ['media-1', 'variant-1'],
+          blocks: { 'media-1': { type: 'gallery', settings: {} }, 'variant-1': { type: 'options', settings: { mode: 'pills', swatches: 'color' } } } },
+        'related-1': { type: 'recommendations', disabled: true, settings: { columns: 3 }, blocks: {}, block_order: [] },
+      },
+    };
+    config.settings.pagePresentation = { product: { productTemplate: tree } };
+    const save = () => t.app.inject({ method: 'PUT', url, headers, payload: { config, expectedVersion: version } });
+    tree.sections['main-product'].block_order.push('unknown-block');
+    expect((await save()).statusCode).toBe(400);
+    tree.sections['main-product'].block_order.pop();
+    const saved = await save();
+    expect(saved.statusCode).toBe(200);
+    const result = await t.app.inject({ method: 'POST', url: base + '/storefront/publish', headers, payload: { expectedVersion: saved.json().version } });
+    expect(result.statusCode).toBe(200);
+    const published = await t.app.inject({ method: 'GET', url: '/public/stores/native-product-tree' });
+    expect(published.json().theme.pagePresentation.product).toEqual({ productTemplate: tree });
+  });
+
   it('publishes custom templates and only exposes the Wishlist launcher for an active installation', async () => {
     const headers = auth(alice);
     const created = await t.app.inject({ method: 'POST', url: '/v1/stores', headers, payload: { name: 'Theme Extensions' } });

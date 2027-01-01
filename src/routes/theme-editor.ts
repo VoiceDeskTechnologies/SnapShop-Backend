@@ -13,6 +13,63 @@ const pageLayoutKey = /^layout:(products|collections|search|policy(?::[a-z0-9-]{
 const presentationKey = /^(layout:(products|collections|search|policy(?::[a-z0-9-]{1,80})?|about|faq|shipping|checkout|missing)|cart|password|(blog|article):[a-z0-9-]+|(product|collection)(:custom:[a-zA-Z0-9_-]+)?)$/;
 const productBlockIds = ['browse', 'vendor', 'title', 'rating', 'price', 'options', 'sku', 'inventory', 'quantity', 'purchase', 'description', 'tags', 'delivery', 'accordion', 'badges', 'embed', 'reviews', 'recommendations', 'recent', 'usp'] as const;
 const productColor = z.string().regex(/^#[0-9a-fA-F]{6}$/);
+const nativeBlockSettings = z.object({
+  color: productColor.optional(),
+  background: productColor.optional(),
+  fontSize: z.number().int().min(12).max(72).optional(),
+  padding: z.number().int().min(0).max(40).optional(),
+  width: z.number().int().min(25).max(100).optional(),
+  alignment: z.enum(['start', 'center', 'end']).optional(),
+  imageFit: z.enum(['contain', 'cover']).optional(),
+  imageRatio: z.enum(['square', 'portrait', 'landscape']).optional(),
+  mode: z.string().max(30).optional(),
+  label: z.string().max(120).optional(),
+  body: z.string().max(8000).optional(),
+  source: z.string().max(120).optional(),
+  icon: z.enum(['truck', 'ruler', 'leaf', 'heart']).optional(),
+  accent: productColor.optional(),
+  secondary: z.boolean().optional(),
+  compact: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+  count: z.number().int().min(0).max(99).optional(),
+  columns: z.number().int().min(2).max(5).optional(),
+  lineHeight: z.number().int().min(90).max(180).optional(),
+  swatches: z.enum(['text', 'color', 'image']).optional(),
+  unavailable: z.enum(['cross', 'hide']).optional(),
+  giftProduct: z.string().max(120).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional(),
+}).strict();
+const nodeId = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/);
+const layoutSettings = z.object({
+  scheme: z.string().max(80).optional(), width: z.enum(['narrow', 'wide', 'full']).optional(),
+  spacing: z.enum(['compact', 'roomy']).optional(), alignment: z.literal('center').optional(),
+  intro: z.string().max(500).optional(), gallery: z.enum(['right', 'stacked']).optional(),
+  mediaWidth: z.enum(['45', '55', '65']).optional(), mediaPosition: z.enum(['left', 'right']).optional(),
+  mediaGallery: z.enum(['stacked', 'grid', 'bottom', 'left']).optional(), mobile: z.enum(['thumbnails', 'hidden', 'dots']).optional(),
+  zoom: z.enum(['lightbox', 'hover', 'none']).optional(), sticky: z.boolean().optional(),
+  paddingTop: z.number().int().min(0).max(100).optional(), paddingBottom: z.number().int().min(0).max(100).optional(),
+}).strict();
+const blockType = z.enum(['gallery', ...productBlockIds]);
+const nativeNode = z.object({ type: blockType, settings: nativeBlockSettings, disabled: z.boolean().optional() }).strict();
+const emptyBlocks = z.object({}).strict();
+const exactOrder = (order: string[], nodes: Record<string, unknown>) =>
+  order.length === Object.keys(nodes).length && new Set(order).size === order.length && order.every(id => Object.hasOwn(nodes, id));
+const mainProduct = z.object({
+  type: z.literal('product-information'), settings: layoutSettings,
+  blocks: z.record(nodeId, nativeNode), block_order: z.array(nodeId).max(productBlockIds.length),
+}).strict().refine(section => exactOrder(section.block_order, section.blocks)
+  && Object.values(section.blocks).some(block => block.type === 'gallery' && !block.disabled)
+  && new Set(Object.values(section.blocks).map(block => block.type)).size === section.block_order.length
+  && Object.values(section.blocks).every(block => !['reviews', 'recommendations', 'recent', 'usp'].includes(block.type)));
+const extraProduct = z.object({
+  type: z.enum(['reviews', 'recommendations', 'recent', 'usp']), settings: nativeBlockSettings,
+  disabled: z.boolean().optional(), blocks: emptyBlocks, block_order: z.array(nodeId).length(0),
+}).strict();
+const nativeProductTemplate = z.object({
+  order: z.array(nodeId).min(1).max(5), sections: z.record(nodeId, z.union([mainProduct, extraProduct])),
+}).strict().refine(tree => exactOrder(tree.order, tree.sections)
+  && tree.sections[tree.order[0]!]?.type === 'product-information'
+  && new Set(Object.values(tree.sections).map(section => section.type)).size === tree.order.length);
+
 const pagePresentation = z.record(z.string().regex(presentationKey), z.object({
   scheme: z.string().max(80).optional(),
   width: z.enum(['narrow', 'wide', 'full']).optional(),
@@ -26,31 +83,8 @@ const pagePresentation = z.record(z.string().regex(presentationKey), z.object({
     enabled: z.boolean(),
     removed: z.boolean().optional(),
   }).strict()).max(productBlockIds.length).refine(blocks => new Set(blocks.map(block => block.id)).size === blocks.length).optional(),
-  productStyles: z.partialRecord(z.enum(['gallery', ...productBlockIds]), z.object({
-    color: productColor.optional(),
-    background: productColor.optional(),
-    fontSize: z.number().int().min(12).max(72).optional(),
-    padding: z.number().int().min(0).max(40).optional(),
-    width: z.number().int().min(25).max(100).optional(),
-    alignment: z.enum(['start', 'center', 'end']).optional(),
-    imageFit: z.enum(['contain', 'cover']).optional(),
-    imageRatio: z.enum(['square', 'portrait', 'landscape']).optional(),
-    mode: z.string().max(30).optional(),
-    label: z.string().max(120).optional(),
-    body: z.string().max(8000).optional(),
-    source: z.string().max(120).optional(),
-    icon: z.enum(['truck', 'ruler', 'leaf', 'heart']).optional(),
-    accent: productColor.optional(),
-    secondary: z.boolean().optional(),
-    compact: z.boolean().optional(),
-    enabled: z.boolean().optional(),
-    count: z.number().int().min(0).max(99).optional(),
-    columns: z.number().int().min(2).max(5).optional(),
-    lineHeight: z.number().int().min(90).max(180).optional(),
-    swatches: z.enum(['text', 'color', 'image']).optional(),
-    unavailable: z.enum(['cross', 'hide']).optional(),
-    giftProduct: z.string().max(120).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional(),
-  }).strict()).optional(),
+  productStyles: z.partialRecord(z.enum(['gallery', ...productBlockIds]), nativeBlockSettings).optional(),
+  productTemplate: nativeProductTemplate.optional(),
   productMedia: z.object({
     width: z.enum(['45', '55', '65']).optional(),
     position: z.enum(['left', 'right']).optional(),
