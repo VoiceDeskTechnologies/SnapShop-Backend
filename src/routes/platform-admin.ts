@@ -509,7 +509,7 @@ export const platformAdminRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
       .select(['t.id','t.ticket_number','t.subject','t.category','t.channel','t.priority','t.status','t.created_at','t.updated_at','t.store_id','t.created_by','t.assigned_admin_id','t.first_response_at','t.resolved_at','t.closed_at','t.snoozed_until','t.last_customer_message_at','s.name as store_name','requester.email as requester_email','requester.full_name as requester_name','requester.created_at as account_created_at','o.owner_id as merchant_id','owner.email as merchant_email','owner.full_name as merchant_name','plan.name as plan_name','sub.status as plan_status']).where('t.id','=',ticketId).executeTakeFirst();
     if (!ticket) return reply.code(404).send({ error: 'not_found' });
     const [messages, admins, related] = await Promise.all([
-      db.selectFrom('platform_support_messages').selectAll().where('ticket_id','=',ticketId).orderBy('created_at').execute(),
+      db.selectFrom('platform_support_messages').selectAll().where('ticket_id','=',ticketId).orderBy('created_at').orderBy('id').execute(),
       db.selectFrom('platform_admins').select(['user_id','email','role']).where('status','=','active').where('role','in',['SUPER_ADMIN','PLATFORM_ADMIN','SUPPORT_AGENT']).orderBy('email').execute(),
       db.selectFrom('platform_support_tickets').select((eb) => eb.fn.countAll<number>().as('count')).where('store_id','=',ticket.store_id).where('id','!=',ticketId).executeTakeFirstOrThrow(),
     ]);
@@ -636,7 +636,7 @@ export const platformAdminRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
     const { ticketId } = z.object({ ticketId: z.string().uuid() }).parse(req.params);
     const ticket = await db.selectFrom('platform_support_tickets').selectAll().where('id','=',ticketId).where('store_id','=',req.tenant!.storeId).where('created_by','=',req.user!.id).executeTakeFirst();
     if (!ticket) return reply.code(404).send({ error: 'not_found' });
-    const messages = await db.selectFrom('platform_support_messages').selectAll().where('ticket_id','=',ticketId).where('visibility','=','public').orderBy('created_at').execute();
+    const messages = await db.selectFrom('platform_support_messages').selectAll().where('ticket_id','=',ticketId).where('visibility','=','public').orderBy('created_at').orderBy('id').execute();
     const attachments = messages.length ? await db.selectFrom('platform_support_attachments').select(['id','message_id','file_name','content_type','size_bytes']).where('ticket_id','=',ticketId).where('status','=','ready').where('message_id','in',messages.map((message) => message.id)).execute() : [];
     return { ticket, messages: messages.map((message) => ({ ...message, attachments: attachments.filter((attachment) => attachment.message_id === message.id) })) };
   });

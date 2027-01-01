@@ -28,6 +28,7 @@ import { themeInstallationRoutes } from './routes/theme-installations.js';
 import { themeEditorRoutes } from './routes/theme-editor.js';
 import { publicStorefrontRoutes, storefrontManagementRoutes } from './routes/storefront.js';
 import { platformAdminRoutes } from './routes/platform-admin.js';
+import { supportLiveRoutes } from './routes/support-live.js';
 import { publicPaymentRoutes, storePaymentRoutes } from './routes/payments.js';
 import { platformPaymentRoutes } from './routes/platform-payments.js';
 import { payoutRoutes } from './routes/payouts.js';
@@ -230,6 +231,7 @@ export async function buildApp({ db, verifyToken, corsOrigins = [], rateLimitMax
       });
       await v1.register(meRoutes, { db });
       await v1.register(platformAdminRoutes, { db });
+      await v1.register(supportLiveRoutes, { db });
       await v1.register(storeRoutes, { db });
       await v1.register(staffRoutes, { db });
       await v1.register(settingsRoutes, { db });

@@ -117,6 +117,50 @@ try {
     }
   }
   assert.deepEqual(routes.map(r=>r.key).sort(),Object.keys(headings).sort());
+  if (process.env.SUPPORT_CHAT_WORKSPACE) {
+    const page = await context.newPage();
+    page.setDefaultTimeout(15000);
+    const staffReply = '/platform/support/tickets/' + ticket.id + '/messages';
+    try {
+      await page.goto(origin + '/help-support');
+      await request(staffReply, { body: 'A live reply from support', visibility: 'public' });
+      await page.getByRole('link', { name: /Help & Support/ }).getByLabel('1 unread support message').waitFor();
+      await page.goto(origin + '/help-support/' + ticket.id);
+      const log = page.getByRole('log', { name: 'Support conversation' });
+      await log.getByText('A live reply from support', { exact: true }).waitFor();
+      await page.getByRole('link', { name: /Your requests/ }).getByLabel('1 unread support message').waitFor({ state: 'hidden' });
+      await page.getByLabel('Attach files').setInputFiles({ name: 'details.txt', mimeType: 'text/plain', buffer: Buffer.from('Test details') });
+      await page.getByText('details.txt', { exact: true }).waitFor();
+      await page.getByRole('button', { name: 'Remove details.txt' }).click();
+      await page.getByRole('textbox', { name: 'Write a message' }).fill('Sent from the merchant chat');
+      await page.getByRole('button', { name: 'Send reply' }).click();
+      await log.getByText('Sent from the merchant chat', { exact: true }).waitFor();
+      await request(staffReply, { body: 'Updated without a page reload', visibility: 'public' });
+      await log.getByText('Updated without a page reload', { exact: true }).waitFor();
+
+      await page.goto(origin + '/admin/support?ticket=' + ticket.id);
+      await log.getByText('Sent from the merchant chat', { exact: true }).waitFor();
+      const details = page.locator('summary').filter({ hasText: 'Ticket details' }).locator('..');
+      await details.locator('summary').click();
+      assert.equal(await details.evaluate(el => el.open), false);
+      await details.locator('summary').click();
+      assert.equal(await details.evaluate(el => el.open), true);
+      await request(base + '/support/tickets/' + ticket.id + '/messages', { body: 'A live merchant reply' });
+      await log.getByText('A live merchant reply', { exact: true }).waitFor();
+      await page.getByRole('button', { name: 'Internal note', exact: true }).click();
+      await page.getByRole('textbox', { name: 'Write an internal note' }).fill('Private staff note');
+      await page.getByRole('button', { name: 'Send internal note' }).click();
+      await log.getByText('Private staff note', { exact: true }).waitFor();
+
+      await page.goto(origin + '/snapbot/workspace');
+      await page.getByRole('heading', { name: 'What are you building?' }).waitFor();
+      await page.getByRole('button', { name: 'Build a luxury skincare store' }).click();
+      assert.equal(await page.getByRole('textbox', { name: 'Message SnapBot' }).inputValue(), 'Build a luxury skincare store');
+      console.log('Live support messages, read badges, attachments, admin sections and SnapBot composer passed.');
+    } finally {
+      await page.close();
+    }
+  }
   if (process.env.PLAN_PAYMENT_WORKSPACE) {
     const page = await context.newPage();
     const paypalId = process.env.PAYPAL_CLIENT_ID;
@@ -995,7 +1039,7 @@ try {
     console.log(JSON.stringify(row));
     await writeFile(join(output,'results.json'),JSON.stringify(results,null,2));
   }
-  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE || process.env.PRODUCT_SWATCH_WORKSPACE || process.env.EDITOR_MOBILE_LAYOUT || process.env.APP_INSTALL_WORKSPACE || process.env.ORDER_ACTIONS_WORKSPACE || process.env.PAYMENT_PROVIDERS_WORKSPACE || process.env.PLAN_PAYMENT_WORKSPACE,'No matching routes');
+  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE || process.env.PRODUCT_SWATCH_WORKSPACE || process.env.EDITOR_MOBILE_LAYOUT || process.env.APP_INSTALL_WORKSPACE || process.env.ORDER_ACTIONS_WORKSPACE || process.env.PAYMENT_PROVIDERS_WORKSPACE || process.env.PLAN_PAYMENT_WORKSPACE || process.env.SUPPORT_CHAT_WORKSPACE,'No matching routes');
   assert.equal(results.filter(r=>r.issues.length).length,0);
   if (process.env.EDITOR_ELEMENTS) {
     const { checkEditorElements } = await import('./store-editor-interactions.mjs');
