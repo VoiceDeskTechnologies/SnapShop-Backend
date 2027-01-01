@@ -117,6 +117,62 @@ try {
     }
   }
   assert.deepEqual(routes.map(r=>r.key).sort(),Object.keys(headings).sort());
+  if (process.env.EDITOR_MOBILE_LAYOUT) {
+    const configurationUrl = base + '/theme-editor/config';
+    const { config, version } = await request(configurationUrl);
+    config.sectionGroups.footer = { sections: [{
+      id: 'mobile-payment-footer', type: 'footer', enabled: true,
+      settings: { paymentAlignment: 'center', paymentBrands: 'visa,mastercard,amex,paypal,apple-pay,google-pay' },
+      blocks: [],
+    }] };
+    const saved = await request(configurationUrl, { config, expectedVersion: version }, 'PUT');
+    await request(base + '/storefront/publish', { expectedVersion: saved.version });
+    const { slug } = await sql('select slug from stores where id=$1', storeId);
+    const mobile = await context.newPage();
+    mobile.setDefaultTimeout(15000);
+    try {
+      await mobile.goto(origin + '/online-store/editor');
+      const tools = mobile.locator('.ssc-editor-tools-row');
+      const controls = tools.locator(':is(.ssc-viewport-buttons, .ssc-history-buttons, .ssc-preview-tools) > button, .ssc-preview-tools summary, .ssc-editor-open-store');
+      await tools.getByRole('button', { name: 'Mobile preview', exact: true }).waitFor();
+      for (const width of [320, 375, 430]) {
+        await mobile.setViewportSize({ width, height: 844 });
+        assert.equal(await controls.count(), 9);
+        const positions = await controls.evaluateAll(nodes => nodes.map(node => {
+          const { top, bottom, left, right, height } = node.getBoundingClientRect();
+          return { top, bottom, left, right, height };
+        }));
+        assert.ok(positions.every((position, index) => position.top === positions[0].top &&
+          position.height >= 44 && position.left >= 0 && position.right <= width &&
+          (index === 0 || position.left >= positions[index - 1].right)), 'Editor icons overflow or wrap at ' + width + 'px');
+      }
+      const mobilePreview = tools.getByRole('button', { name: 'Mobile preview', exact: true });
+      await mobilePreview.click();
+      await tools.getByRole('button', { name: 'Mobile preview', exact: true, pressed: true }).waitFor();
+      await tools.locator('summary[aria-label="Editor actions"]').click();
+      await tools.getByRole('button', { name: 'Keyboard shortcuts', exact: true }).waitFor();
+
+      await mobile.goto(origin + '/shop/' + slug);
+      const paymentList = mobile.locator('footer').getByRole('list', { name: 'Accepted payment methods', exact: true });
+      await paymentList.waitFor();
+      for (const width of [320, 375, 430]) {
+        await mobile.setViewportSize({ width, height: 844 });
+        const badges = await paymentList.getByRole('listitem').evaluateAll(items => items.map(item => {
+          const { top, left, right, width, height } = item.getBoundingClientRect();
+          return { top, left, right, width, height };
+        }));
+        assert.equal(badges.length, 6);
+        assert.ok(badges.every((badge, index) => badge.top === badges[0].top &&
+          badge.width === badges[0].width && badge.height === badges[0].height &&
+          badge.left >= 0 && badge.right <= width && (index === 0 || badge.left > badges[index - 1].right)),
+        'Footer badges overflow or wrap at ' + width + 'px');
+      }
+      console.log('Mobile editor toolbar and storefront footer badges fit at 320, 375, and 430px.');
+    } finally {
+      await mobile.close();
+    }
+  }
+
   if (process.env.PRODUCT_SWATCH_WORKSPACE) {
     const { id } = await request(base + '/products', { title: 'Swatch linen', priceCents: 4500, status: 'active', quantity: 5 });
     await request(base + '/products/' + id + '/variants', { variants: [
@@ -716,7 +772,7 @@ try {
     console.log(JSON.stringify(row));
     await writeFile(join(output,'results.json'),JSON.stringify(results,null,2));
   }
-  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE || process.env.PRODUCT_SWATCH_WORKSPACE,'No matching routes');
+  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE || process.env.PRODUCT_SWATCH_WORKSPACE || process.env.EDITOR_MOBILE_LAYOUT,'No matching routes');
   assert.equal(results.filter(r=>r.issues.length).length,0);
   if (process.env.EDITOR_ELEMENTS) {
     const { checkEditorElements } = await import('./store-editor-interactions.mjs');
