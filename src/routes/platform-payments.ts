@@ -13,6 +13,7 @@ export const platformPaymentRoutes: FastifyPluginAsync<{ db: Db }> = async (app,
     const { planId, interval } = z.object({ planId:z.string().uuid(), interval:z.enum(['monthly','annual']) }).parse(req.body);
     const key = process.env.STRIPE_SECRET_KEY?.trim();
     if (!key) return reply.code(503).send({ error:'stripe_not_configured' });
+    if (!process.env.STRIPE_WEBHOOK_SECRET?.trim()) return reply.code(503).send({ error:'stripe_billing_webhook_not_configured' });
     const plan = await db.selectFrom('platform_subscription_plans').select(['id','name','monthly_price_cents','annual_price_cents','currency','active']).where('id','=',planId).where('active','=',true).executeTakeFirst();
     if (!plan) return reply.code(404).send({ error:'plan_unavailable' });
     const cents = interval === 'annual' ? plan.annual_price_cents : plan.monthly_price_cents;

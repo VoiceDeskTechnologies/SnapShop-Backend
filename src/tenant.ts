@@ -62,7 +62,8 @@ export function requireStore(db: Db, permission?: string) {
     ));
     if (subscriptionExpired) {
       const path = req.url.split('?')[0] ?? '';
-      let planCheckout = path.endsWith('/billing/paypal/orders') && (req.body as { purpose?: string } | undefined)?.purpose === 'plan_purchase';
+      let planCheckout = path.endsWith('/billing/stripe/checkout')
+        || (path.endsWith('/billing/paypal/orders') && (req.body as { purpose?: string } | undefined)?.purpose === 'plan_purchase');
       const captureMatch = path.match(/\/billing\/paypal\/orders\/([^/]+)\/capture$/);
       if (!planCheckout && captureMatch) {
         const transaction = await db.selectFrom('paypal_transactions').select('purpose').where('store_id','=',storeId).where('paypal_order_id','=',decodeURIComponent(captureMatch[1]!)).where('buyer_user_id','=',req.user.id).executeTakeFirst();

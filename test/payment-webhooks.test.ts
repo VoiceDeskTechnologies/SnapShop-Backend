@@ -52,6 +52,48 @@ it('verifies signed Stripe deliveries and requires a successful PayPal verificat
     expect((await deliver('evt_conflict','succeeded','pi_two')).statusCode).toBe(500);
     expect(await state(second.id)).toMatchObject({ status: 'cancelled', payment_status: 'voided' });
 
+    const connectSecret = 'whsec_connect_fixture';
+    vi.stubEnv('STRIPE_CONNECT_WEBHOOK_SECRET', connectSecret);
+    const fourth = await order(1004);
+    await t.db.insertInto('stripe_store_payments').values({
+      store_id: store, order_id: fourth.id, amount_cents: 1000, currency: 'USD', status: 'created', payment_intent_id: 'pi_connect',
+    }).execute();
+    const connectEvent = {
+      id: 'evt_connect_paid', object: 'event', account: 'acct_shop', type: 'payment_intent.succeeded',
+      data: { object: { id: 'pi_connect', amount_received: 1000, currency: 'usd' } },
+    };
+    function deliverSigned(url: string, event: object, signingSecret: string) {
+      const payload = JSON.stringify(event);
+      const signature = stripe.webhooks.generateTestHeaderString({ payload, secret: signingSecret });
+      return t.app.inject({ method: 'POST', url, headers: { 'content-type': 'application/json', 'stripe-signature': signature }, payload });
+    }
+    expect((await deliverSigned('/webhooks/stripe/connect', connectEvent, secret)).statusCode).toBe(400);
+    expect((await deliverSigned('/webhooks/stripe', connectEvent, secret)).json()).toMatchObject({ ignored: true });
+    expect((await state(fourth.id)).payment_status).toBe('pending');
+    expect((await deliverSigned('/webhooks/stripe/connect', connectEvent, connectSecret)).statusCode).toBe(200);
+    expect((await state(fourth.id)).payment_status).toBe('paid');
+
+    const plan = await t.db.selectFrom('platform_subscription_plans').select('id').where('slug', '=', 'launch').executeTakeFirstOrThrow();
+    const subscriptionEvent = {
+      id: 'evt_subscription_active', object: 'event', type: 'customer.subscription.created',
+      data: { object: { id: 'sub_fixture', status: 'active', customer: 'cus_fixture',
+        metadata: { store_id: store, plan_id: plan.id, billing_interval: 'monthly' },
+        items: { data: [{ current_period_end: 1893456000 }] }, cancel_at_period_end: false } },
+    };
+    expect((await deliverSigned('/webhooks/stripe/connect', subscriptionEvent, connectSecret)).json()).toMatchObject({ ignored: true });
+    const subscription = await deliverSigned('/webhooks/stripe', subscriptionEvent, secret);
+    expect(subscription.statusCode, subscription.body).toBe(200);
+    expect(await t.db.selectFrom('platform_subscriptions').select(['status', 'stripe_subscription_id', 'plan_id'])
+      .where('store_id', '=', store).executeTakeFirst()).toMatchObject({ status: 'active', stripe_subscription_id: 'sub_fixture', plan_id: plan.id });
+
+    await t.db.updateTable('platform_subscriptions').set({ status: 'canceled' }).where('store_id', '=', store).execute();
+    vi.stubEnv('STRIPE_WEBHOOK_SECRET', '');
+    const restart = await t.app.inject({ method: 'POST', url: '/v1/stores/' + store + '/billing/stripe/checkout', headers,
+      payload: { planId: plan.id, interval: 'monthly' } });
+    expect(restart.statusCode, restart.body).toBe(503);
+    expect(restart.json()).toMatchObject({ error: 'stripe_billing_webhook_not_configured' });
+    vi.stubEnv('STRIPE_WEBHOOK_SECRET', secret);
+
     const third = await order(1003);
     await t.db.insertInto('paypal_transactions').values({ store_id: store, order_id: third.id, purpose: 'store_order',
       theme_id: null, plan_id: null, buyer_user_id: null, paypal_merchant_id: 'merchant_shop', paypal_capture_id: null,

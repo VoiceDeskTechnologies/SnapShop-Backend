@@ -69,7 +69,14 @@ async function main() {
   report('Email verification and password recovery', 'unverified', 'Confirm site URL, redirect allowlist, and delivery with a test account.');
   describeConfig('Public web and CORS', ['WEB_URL', 'APP_PUBLIC_URL', 'CORS_ORIGINS']);
   describeConfig('Stripe Billing', ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET']);
-  describeConfig('Stripe storefront checkout', ['STRIPE_SECRET_KEY', 'STRIPE_PUBLISHABLE_KEY', 'STRIPE_WEBHOOK_SECRET']);
+  describeConfig('Stripe storefront checkout', ['STRIPE_SECRET_KEY', 'STRIPE_PUBLISHABLE_KEY']);
+  if (configured('STRIPE_CONNECT_WEBHOOK_SECRET')) {
+    report('Stripe Connect webhook', 'configured', 'Verify connected-account event delivery at /webhooks/stripe/connect.');
+  } else if (configured('STRIPE_WEBHOOK_SECRET')) {
+    report('Stripe Connect webhook', 'unverified', 'Using the legacy shared webhook. For separate destinations, set STRIPE_CONNECT_WEBHOOK_SECRET.');
+  } else {
+    report('Stripe Connect webhook', 'missing', 'STRIPE_CONNECT_WEBHOOK_SECRET');
+  }
   describeConfig('PayPal storefront checkout', ['PAYPAL_CLIENT_ID', 'PAYPAL_CLIENT_SECRET', 'PAYPAL_WEBHOOK_ID']);
   describeConfig('PayPal merchant onboarding', ['PAYPAL_PARTNER_MERCHANT_ID', 'PAYPAL_PARTNER_ATTRIBUTION_ID']);
   if (configured('PAYPAL_CLIENT_ID', 'PAYPAL_CLIENT_SECRET') && process.env.PAYPAL_ENV !== 'live') {

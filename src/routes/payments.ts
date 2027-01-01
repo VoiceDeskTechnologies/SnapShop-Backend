@@ -482,7 +482,7 @@ export const storePaymentRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { 
     const account = await db.selectFrom('store_paypal_accounts').select(['merchant_id','status','payments_receivable','primary_email_confirmed','enabled_for_checkout','merchant_email','updated_at']).where('store_id','=',storeId).executeTakeFirst();
     const config = getPayPalConfig();
     return { connected: Boolean(account?.status === 'connected' && account.payments_receivable && account.primary_email_confirmed), enabled: account?.enabled_for_checkout ?? false,
-      merchantId: account?.merchant_id ?? null, merchantEmail: account?.merchant_email ?? null, status: account?.status ?? 'not_connected', platformReady: Boolean(config?.partnerMerchantId) };
+      merchantId: account?.merchant_id ?? null, merchantEmail: account?.merchant_email ?? null, status: account?.status ?? 'not_connected', platformReady: Boolean(config?.partnerMerchantId && config.attributionId) };
   });
 
   app.post('/stores/:storeId/paypal/connect', { preHandler: requireStore(db, 'settings:write') }, async (req, reply) => {

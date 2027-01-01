@@ -1,4 +1,4 @@
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import Stripe from 'stripe';
 import { z } from 'zod';
 import type { Db } from '../db/index.js';
@@ -29,8 +29,9 @@ async function finishEvent(db: Db, id: string, status: 'processed' | 'failed', e
 }
 
 export const paymentWebhookRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { db }) => {
-  app.post('/webhooks/stripe', async (req, reply) => {
-    const secret = process.env.STRIPE_WEBHOOK_SECRET?.trim();
+  async function handleStripeWebhook(req: FastifyRequest, reply: FastifyReply, connected: boolean) {
+    const connectSecret = process.env.STRIPE_CONNECT_WEBHOOK_SECRET?.trim();
+    const secret = connected ? connectSecret : process.env.STRIPE_WEBHOOK_SECRET?.trim();
     const signature = req.headers['stripe-signature'];
     if (!secret) return reply.code(503).send({ error:'stripe_webhook_not_configured' });
     if (typeof signature !== 'string' || !signature.trim()) return reply.code(400).send({ error:'missing_signature_headers' });
@@ -39,11 +40,15 @@ export const paymentWebhookRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
     let event: Stripe.Event;
     try { event = stripe.webhooks.constructEvent(req.rawBody, signature, secret); }
     catch (error) { req.log.warn({ err:error },'Stripe webhook signature rejected'); return reply.code(400).send({ error:'invalid_signature' }); }
+    const subscriptionEvent = event.type.startsWith('customer.subscription.');
+    if (event.account ? subscriptionEvent || (!connected && !!connectSecret) : connected || !subscriptionEvent) {
+      return { received: true, ignored: true };
+    }
     const claim = await claimEvent(db,'stripe',idSchema.parse(event.id),event.type);
     if (!claim.claimed) return claim.duplicate ? reply.code(200).send({ received:true, duplicate:true }) : reply.code(503).send({ error:'event_processing' });
     let merchantStoreId:string|undefined;
     try {
-      if (event.type.startsWith('customer.subscription.')) {
+      if (subscriptionEvent) {
         const subscription = event.data.object as Stripe.Subscription;
         const storeId = subscription.metadata.store_id;
         const planId = subscription.metadata.plan_id;
@@ -54,7 +59,8 @@ export const paymentWebhookRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
           : subscription.status === 'past_due' || subscription.status === 'unpaid' || subscription.status === 'incomplete' ? 'past_due'
           : subscription.status === 'paused' ? 'paused' : 'canceled';
         const customerId = typeof subscription.customer === 'string' ? subscription.customer : subscription.customer.id;
-        const currentPeriodEnd = subscription.items.data[0]?.current_period_end;
+        const currentPeriodEnd = subscription.items.data[0]?.current_period_end
+          ?? (subscription as Stripe.Subscription & { current_period_end?: number }).current_period_end;
         const periodEnd = typeof currentPeriodEnd === 'number' ? new Date(currentPeriodEnd * 1000) : null;
         await db.insertInto('platform_subscriptions').values({ store_id:storeId,plan_id:planId,status:state,billing_interval:interval,current_period_end:periodEnd,stripe_customer_id:customerId,stripe_subscription_id:subscription.id,cancel_at_period_end:subscription.cancel_at_period_end,payment_provider:'stripe',updated_by:null })
           .onConflict((oc)=>oc.column('store_id').doUpdateSet({ plan_id:planId,status:state,billing_interval:interval,current_period_end:periodEnd,stripe_customer_id:customerId,stripe_subscription_id:subscription.id,cancel_at_period_end:subscription.cancel_at_period_end,payment_provider:'stripe',updated_at:new Date(),updated_by:null })).execute();
@@ -111,7 +117,10 @@ export const paymentWebhookRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
       req.log.error({ err:error, storeId:merchantStoreId, providerEventId:event.id, providerEventType:event.type },'Stripe webhook processing failed');
       return reply.code(500).send({ error:'webhook_processing_failed' });
     }
-  });
+  }
+
+  app.post('/webhooks/stripe', (req, reply) => handleStripeWebhook(req, reply, false));
+  app.post('/webhooks/stripe/connect', (req, reply) => handleStripeWebhook(req, reply, true));
 
   app.post('/webhooks/paypal', async (req, reply) => {
     const config = getPayPalConfig();
