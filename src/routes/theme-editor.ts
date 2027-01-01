@@ -11,6 +11,8 @@ const pageBodySection = (section: z.infer<typeof ThemeConfigurationSchema>['temp
 
 const pageLayoutKey = /^layout:(products|collections|search|policy(?::[a-z0-9-]{1,80})?|about|faq|shipping|checkout|missing):(before|after)$/;
 const presentationKey = /^(layout:(products|collections|search|policy(?::[a-z0-9-]{1,80})?|about|faq|shipping|checkout|missing)|cart|password|(blog|article):[a-z0-9-]+|(product|collection)(:custom:[a-zA-Z0-9_-]+)?)$/;
+const productBlockIds = ['browse', 'vendor', 'title', 'rating', 'price', 'options', 'inventory', 'quantity', 'purchase', 'description', 'tags', 'delivery', 'reviews', 'recommendations'] as const;
+const productColor = z.string().regex(/^#[0-9a-fA-F]{6}$/);
 const pagePresentation = z.record(z.string().regex(presentationKey), z.object({
   scheme: z.string().max(80).optional(),
   width: z.enum(['narrow', 'wide', 'full']).optional(),
@@ -20,9 +22,19 @@ const pagePresentation = z.record(z.string().regex(presentationKey), z.object({
   gallery: z.enum(['right', 'stacked']).optional(),
   cards: z.enum(['standard', 'editorial', 'compact', '3d']).optional(),
   productBlocks: z.array(z.object({
-    id: z.enum(['browse', 'vendor', 'title', 'rating', 'price', 'options', 'inventory', 'quantity', 'purchase', 'description', 'tags', 'delivery', 'reviews', 'recommendations']),
+    id: z.enum(productBlockIds),
     enabled: z.boolean(),
   }).strict()).max(14).refine(blocks => new Set(blocks.map(block => block.id)).size === blocks.length).optional(),
+  productStyles: z.partialRecord(z.enum(['gallery', ...productBlockIds]), z.object({
+    color: productColor.optional(),
+    background: productColor.optional(),
+    fontSize: z.number().int().min(12).max(72).optional(),
+    padding: z.number().int().min(0).max(40).optional(),
+    width: z.number().int().min(25).max(100).optional(),
+    alignment: z.enum(['start', 'center', 'end']).optional(),
+    imageFit: z.enum(['contain', 'cover']).optional(),
+    imageRatio: z.enum(['square', 'portrait', 'landscape']).optional(),
+  }).strict()).optional(),
 }).strict());
 
 function draftPatch(config: z.infer<typeof ThemeConfigurationSchema>) {

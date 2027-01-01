@@ -148,6 +148,59 @@ try {
       await preview.getByRole('heading', { name: 'You may also like', exact: true }).waitFor();
 
       const template = editor.getByRole('region', { name: 'Product template' });
+      const heading = preview.getByRole('heading', { name: 'Canvas tote', exact: true });
+      await heading.click();
+      const productSettings = editor.getByRole('complementary', { name: 'Product settings' });
+      await productSettings.getByRole('heading', { name: 'Product title' }).waitFor();
+      await preview.locator('[data-product-preview-block="title"][data-product-selected]').waitFor();
+      await productSettings.getByLabel('Text size').selectOption('48');
+      await productSettings.getByLabel('Text color').fill('#502183');
+      await productSettings.getByLabel('Background color').fill('#ffe2da');
+      await productSettings.getByLabel('Block width').selectOption('75');
+      await preview.locator('[data-product-preview-block="title"][data-product-background]').waitFor();
+      const titleDesign = el => ({
+        size: getComputedStyle(el).fontSize,
+        color: getComputedStyle(el).color,
+        background: getComputedStyle(el.parentElement).backgroundColor,
+        width: el.parentElement.style.width,
+      });
+      const expectedTitleDesign = { size: '48px', color: 'rgb(80, 33, 131)', background: 'rgb(255, 226, 218)', width: '75%' };
+      await editor.waitForFunction(() => document.querySelector('iframe').contentDocument
+        .querySelector('[data-product-preview-block="title"]')?.style.width === '75%');
+      assert.deepEqual(await heading.evaluate(titleDesign), expectedTitleDesign);
+
+      await preview.locator('.ssc-pdp-main-image').click();
+      await productSettings.getByRole('heading', { name: 'Product gallery' }).waitFor();
+      await productSettings.getByLabel('Image shape').selectOption('landscape');
+      await preview.locator('[data-product-preview-block="gallery"][data-product-ratio]').waitFor();
+      assert.equal(await preview.locator('.ssc-pdp-main-image').evaluate(image => getComputedStyle(image).aspectRatio), '4 / 3');
+
+      await template.getByRole('button', { name: 'Product layout', exact: true }).click();
+      await productSettings.getByLabel('Product gallery layout').selectOption('stacked');
+      await preview.locator('[data-product-gallery="stacked"]').waitFor();
+      await productSettings.getByRole('button', { name: 'Back to sections' }).click();
+
+      const inspect = editor.getByRole('button', { name: 'Select elements in preview' });
+      await inspect.click();
+      await preview.locator('[data-product-preview-block]').first().waitFor({ state: 'detached' });
+      await preview.getByRole('button', { name: 'Add to bag', exact: true }).click();
+      await preview.getByText('1 item added to your bag.', { exact: true }).waitFor();
+      await preview.getByRole('heading', { name: 'Your bag', exact: true }).waitFor();
+      await preview.getByRole('button', { name: 'Close cart', exact: true }).last().click();
+      await inspect.click();
+
+      await editor.setViewportSize({ width: 390, height: 844 });
+      await editor.getByRole('button', { name: 'Mobile preview', exact: true }).click();
+      await heading.click();
+      const mobileSettings = editor.getByRole('complementary', { name: 'Editor settings' });
+      await mobileSettings.getByRole('heading', { name: 'Product title' }).waitFor();
+      assert.equal(await mobileSettings.getByLabel('Text size').inputValue(), '48');
+      await mobileSettings.getByRole('button', { name: 'Close panel', exact: true }).click();
+      await editor.setViewportSize({ width: 1600, height: 900 });
+      await editor.getByRole('button', { name: 'Desktop preview', exact: true }).click();
+      await heading.click();
+      await productSettings.getByRole('button', { name: 'Back to sections' }).click();
+
       const stars = template.locator('[data-product-block="rating"]');
       await stars.dragTo(editor.locator('[data-product-block="title"]'));
       await editor.waitForFunction(() => {
@@ -175,6 +228,9 @@ try {
       assert.equal(publicReviews.reviews.count, 1);
       assert.ok(!JSON.stringify(publicReviews).includes('private-buyer@example.test'));
       await editor.goto(origin + '/shop/' + store.slug + '/products/canvas-tote');
+      assert.deepEqual(await editor.getByRole('heading', { name: 'Canvas tote', exact: true }).evaluate(titleDesign), expectedTitleDesign);
+      await editor.locator('[data-product-gallery="stacked"]').waitFor();
+      assert.equal(await editor.locator('[data-product-preview-block]').count(), 0);
       const info = editor.locator('.ssc-pdp-info');
       const rating = info.getByRole('img', { name: '4 out of 5 stars' });
       await rating.waitFor();
@@ -184,7 +240,7 @@ try {
       await editor.getByRole('link', { name: /Linen shirt/ }).click();
       await editor.getByRole('img', { name: '0 out of 5 stars' }).first().waitFor();
       await editor.getByText('No published reviews yet.', { exact: true }).waitFor();
-      console.log('Product template editing, review privacy, and storefront publishing passed.');
+      console.log('Product preview inspection, layout and style publishing, and review privacy passed.');
     } finally {
       await editor.close();
     }
