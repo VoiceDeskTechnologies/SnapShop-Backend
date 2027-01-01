@@ -87,6 +87,7 @@ it('verifies signed Stripe deliveries and requires a successful PayPal verificat
       .where('store_id', '=', store).executeTakeFirst()).toMatchObject({ status: 'active', stripe_subscription_id: 'sub_fixture', plan_id: plan.id });
 
     await t.db.updateTable('platform_subscriptions').set({ status: 'canceled' }).where('store_id', '=', store).execute();
+    await t.db.insertInto('platform_settings').values({ setting_key: 'billing.plan_stripe_enabled', value: JSON.parse('true'), updated_by: null }).execute();
     vi.stubEnv('STRIPE_WEBHOOK_SECRET', '');
     const restart = await t.app.inject({ method: 'POST', url: '/v1/stores/' + store + '/billing/stripe/checkout', headers,
       payload: { planId: plan.id, interval: 'monthly' } });
@@ -124,6 +125,72 @@ it('verifies signed Stripe deliveries and requires a successful PayPal verificat
     expect(captured.statusCode, captured.body).toBe(200);
     expect((await paypal('pp_paid')).json().duplicate).toBe(true);
     expect(await state(third.id)).toMatchObject({ payment_status: 'paid', payment_method: 'paypal' });
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    await t.app.close();
+    await t.db.destroy();
+  }
+}, 90000);
+
+
+it('controls plan payment providers and applies a PayPal prepaid purchase only once', async () => {
+  vi.stubEnv('PAYPAL_ENV', 'sandbox');
+  vi.stubEnv('PAYPAL_CLIENT_ID', 'plan-merchant');
+  vi.stubEnv('PAYPAL_CLIENT_SECRET', 'test-only');
+  vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_fixture');
+  vi.stubEnv('STRIPE_WEBHOOK_SECRET', 'whsec_fixture');
+  const t = await createTestDb();
+  try {
+    const owner = await t.addUser('plan-owner@example.test');
+    const admin = await t.addUser('plan-admin@example.test');
+    const headers = { authorization: 'Bearer ' + owner };
+    const adminHeaders = { authorization: 'Bearer ' + admin };
+    await t.client.query("insert into platform_admins(user_id,email,role) values ($1,$2,'SUPER_ADMIN')", [admin, 'plan-admin@example.test']);
+    const store = (await t.app.inject({ method: 'POST', url: '/v1/stores', headers, payload: { name: 'Plan shop' } })).json().id;
+    const billingUrl = '/v1/stores/' + store + '/billing';
+    const plan = await t.db.selectFrom('platform_subscription_plans').select(['id', 'currency', 'monthly_price_cents'])
+      .where('slug', '=', 'launch').executeTakeFirstOrThrow();
+    const options = () => t.app.inject({ method: 'GET', url: billingUrl + '/plan-checkout-options', headers }).then(response => response.json());
+    const save = (values: Record<string, unknown>, auth = adminHeaders) =>
+      t.app.inject({ method: 'PUT', url: '/v1/platform/settings', headers: auth, payload: { values } });
+    expect(await options()).toMatchObject({ paypal: true, stripe: false });
+    expect((await save({ 'billing.plan_paypal_enabled': false }, headers)).statusCode).toBe(403);
+    expect((await save({ 'billing.plan_paypal_enabled': 'false' })).statusCode).toBe(400);
+    const purchase = { purpose: 'plan_purchase', itemId: plan.id, billingInterval: 'monthly' };
+    const openPayPal = (billing?: Record<string, string>) => t.app.inject({
+      method: 'POST', url: billingUrl + '/paypal/orders', headers, payload: { ...purchase, billing },
+    });
+    expect((await openPayPal()).json().error).toBe('billing_details_required');
+    expect((await save({ 'billing.plan_paypal_enabled': false, 'billing.plan_stripe_enabled': true })).statusCode).toBe(200);
+    expect(await options()).toMatchObject({ paypal: false, stripe: true });
+    expect((await openPayPal()).json().error).toBe('plan_provider_disabled');
+    expect((await save({ 'billing.plan_paypal_enabled': true, 'billing.plan_stripe_enabled': false })).statusCode).toBe(200);
+
+    const billing = { firstName: 'Casey', lastName: 'Lane', email: 'billing@example.test', address1: '123 Test Street', city: 'Kingston', country: 'JM' };
+    const amount = { currency_code: plan.currency.trim(), value: (Number(plan.monthly_price_cents) / 100).toFixed(2) };
+    const paypal = vi.fn(async (url: string) => {
+      if (url.endsWith('/v1/oauth2/token')) return Response.json({ access_token: 'test-token' });
+      if (url.endsWith('/v2/checkout/orders')) return Response.json({ id: 'plan-fixture-order' });
+      if (url.endsWith('/v2/checkout/orders/plan-fixture-order/capture')) return Response.json({
+        status: 'COMPLETED', purchase_units: [{ payments: { captures: [{ id: 'plan-fixture-capture', status: 'COMPLETED', amount }] } }],
+      });
+      throw Error('Unexpected PayPal request: ' + url);
+    });
+    vi.stubGlobal('fetch', paypal);
+    const order = await openPayPal(billing);
+    expect(order.statusCode, order.body).toBe(201);
+    expect(await t.db.selectFrom('paypal_transactions').select('metadata').where('paypal_order_id', '=', 'plan-fixture-order').executeTakeFirst()).toMatchObject({ metadata: { billing } });
+    expect((await save({ 'billing.plan_paypal_enabled': false })).statusCode).toBe(200);
+    const capture = () => t.app.inject({ method: 'POST', url: billingUrl + '/paypal/orders/plan-fixture-order/capture', headers });
+    const first = await capture();
+    expect(first.statusCode, first.body).toBe(200);
+    const subscription = () => t.db.selectFrom('platform_subscriptions').select(['status', 'payment_provider', 'current_period_end']).where('store_id', '=', store).executeTakeFirst();
+    const activated = await subscription();
+    expect(activated).toMatchObject({ status: 'active', payment_provider: 'paypal' });
+    expect((await capture()).statusCode).toBe(200);
+    expect(await subscription()).toEqual(activated);
+    expect(paypal.mock.calls.filter(([url]) => url.endsWith('/capture'))).toHaveLength(1);
   } finally {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();

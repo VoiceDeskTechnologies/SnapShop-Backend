@@ -3,6 +3,7 @@ import Stripe from 'stripe';
 import { z } from 'zod';
 import type { Db } from '../db/index.js';
 import { getPayPalConfig, payPalRequest } from '../paypal.js';
+import { completePlatformPayPalPurchase } from '../payments/plan-checkout.js';
 import { recordPayPalDispute, recordPayPalRefund, recordStripeDispute, recordStripeRefund, settlePayPalOrder, settleStripePayment } from '../payments/settlement.js';
 
 type Provider = 'stripe' | 'paypal';
@@ -160,14 +161,18 @@ export const paymentWebhookRoutes: FastifyPluginAsync<{ db: Db }> = async (app, 
         const amountCents = typeof amount.value === 'string' ? Math.round(Number(amount.value) * 100) : NaN;
         if (!captureId || !orderId || !currency || !Number.isSafeInteger(amountCents)) throw new Error('capture_details_missing');
         const payee = resource.payee && typeof resource.payee === 'object' ? resource.payee as Record<string,unknown> : {};
-        if (typeof payee.merchant_id === 'string') {
-          const transaction = await db.selectFrom('paypal_transactions').select('paypal_merchant_id')
-            .where('paypal_order_id','=',orderId).where('purpose','=','store_order').executeTakeFirst();
-          if (transaction?.paypal_merchant_id !== payee.merchant_id) throw new Error('merchant_account_mismatch');
+        const transaction = await db.selectFrom('paypal_transactions').select(['purpose','store_id','paypal_merchant_id'])
+          .where('paypal_order_id','=',orderId).executeTakeFirst();
+        if (transaction?.purpose === 'plan_purchase' || transaction?.purpose === 'theme_purchase') {
+          const completed = await completePlatformPayPalPurchase(db, { orderId, captureId, amountCents, currency });
+          if (!completed) throw new Error('platform_purchase_could_not_be_applied');
+          merchantStoreId = transaction.store_id ?? undefined;
+        } else {
+          if (typeof payee.merchant_id === 'string' && transaction?.paypal_merchant_id !== payee.merchant_id) throw new Error('merchant_account_mismatch');
+          const settled = await settlePayPalOrder(db, { paypalOrderId:orderId, captureId, amountCents, currency });
+          if (!settled.ok) throw new Error(settled.error);
+          merchantStoreId = settled.storeId;
         }
-        const settled = await settlePayPalOrder(db,{ paypalOrderId:orderId, captureId, amountCents, currency });
-        if (!settled.ok) throw new Error(settled.error);
-        merchantStoreId=settled.storeId;
       } else if (event.data.event_type === 'PAYMENT.CAPTURE.REFUNDED') {
         const resource = event.data.resource;
         if (resource.status !== 'COMPLETED') throw new Error('refund_not_completed');

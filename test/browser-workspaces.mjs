@@ -117,6 +117,79 @@ try {
     }
   }
   assert.deepEqual(routes.map(r=>r.key).sort(),Object.keys(headings).sort());
+  if (process.env.PLAN_PAYMENT_WORKSPACE) {
+    const page = await context.newPage();
+    const paypalId = process.env.PAYPAL_CLIENT_ID;
+    const paypalSecret = process.env.PAYPAL_CLIENT_SECRET;
+    page.setDefaultTimeout(15000);
+    try {
+      await page.goto(origin + '/admin/settings?tab=subscriptions');
+      const paypal = page.getByRole('form', { name: 'PayPal plan payments' });
+      const stripe = page.getByRole('form', { name: 'Stripe plan payments' });
+      await paypal.getByRole('button', { name: 'On', pressed: true }).waitFor();
+      await stripe.getByRole('button', { name: 'Off', pressed: true }).waitFor();
+      await stripe.getByRole('button', { name: 'On' }).click();
+      await stripe.getByRole('button', { name: 'On', pressed: true }).waitFor();
+      await stripe.getByRole('button', { name: 'Off' }).click();
+      await stripe.getByRole('button', { name: 'Off', pressed: true }).waitFor();
+      await paypal.getByRole('button', { name: 'Off' }).click();
+      await paypal.getByRole('button', { name: 'Off', pressed: true }).waitFor();
+      await page.goto(origin + '/platform-checkout?purpose=plan&interval=monthly&id=' + plan);
+      await page.getByText('Plan checkout is currently unavailable.').waitFor();
+
+      await page.goto(origin + '/admin/settings?tab=subscriptions');
+      await paypal.getByRole('button', { name: 'On' }).click();
+      await paypal.getByRole('button', { name: 'On', pressed: true }).waitFor();
+      await page.goto(origin + '/platform-checkout?preview=1');
+      await page.getByRole('heading', { name: 'Checkout preview' }).waitFor();
+      await page.getByLabel('First name', { exact: true }).waitFor();
+      await page.locator('select[name="country"]').waitFor();
+      await page.getByRole('button', { name: 'Pay with debit or credit card' }).waitFor();
+      assert.equal(await page.getByRole('button', { name: 'Continue to Stripe' }).count(), 0);
+      process.env.PAYPAL_CLIENT_ID = 'paypal-browser-fixture';
+      process.env.PAYPAL_CLIENT_SECRET = 'test-only';
+      await page.addInitScript(() => {
+        window.paypal = { createInstance: async () => ({
+          findEligibleMethods: async () => ({ isEligible: () => true }),
+          createPayPalOneTimePaymentSession: async () => ({ start: async () => {} }),
+          createCardFieldsOneTimePaymentSession: () => ({
+            createCardFieldsComponent: ({ placeholder }) => Object.assign(document.createElement('input'), { placeholder }),
+            submit: async (orderId, options) => {
+              window.paypalBillingFixture = options.billingAddress;
+              return { state: 'succeeded', data: { orderId } };
+            },
+          }),
+        }) };
+      });
+      let orderBilling;
+      await page.route('**/api/paypal/platform/config', route => route.fulfill({ json: { clientToken: 'fixture', sdkUrl: '/fixture.js' } }));
+      await page.route('**/api/paypal/platform/orders', route => {
+        orderBilling = route.request().postDataJSON().billing;
+        return route.fulfill({ json: { id: 'test-plan-order' } });
+      });
+      await page.route('**/api/paypal/platform/orders/test-plan-order/capture', route => route.fulfill({ json: { ok: true } }));
+      await page.goto(origin + '/platform-checkout?purpose=plan&interval=monthly&id=' + plan);
+      await page.locator('paypal-button').waitFor();
+      await page.getByLabel('First name', { exact: true }).fill('Casey');
+      await page.getByLabel('Last name', { exact: true }).fill('Lane');
+      await page.getByLabel('Street address', { exact: true }).fill('123 Test Street');
+      await page.getByLabel('City or town', { exact: true }).fill('Kingston');
+      await page.locator('select[name="country"]').selectOption('JM');
+      await page.getByRole('button', { name: 'Pay with debit or credit card' }).click();
+      await page.getByPlaceholder('Card number', { exact: true }).waitFor();
+      await page.getByRole('button', { name: /^Pay [^w]/ }).click();
+      await page.waitForURL(origin + '/billing-plan?purchase=complete');
+      assert.equal(orderBilling.country, 'JM');
+      assert.deepEqual(await page.evaluate(() => window.paypalBillingFixture), { streetAddress: '123 Test Street', city: 'Kingston', state: '', postalCode: '', countryCode: 'JM' });
+      console.log('Plan provider On/Off controls, billing details and hosted-card handoff passed.');
+    } finally {
+      if (paypalId === undefined) delete process.env.PAYPAL_CLIENT_ID;
+      else process.env.PAYPAL_CLIENT_ID = paypalId;
+      if (paypalSecret === undefined) delete process.env.PAYPAL_CLIENT_SECRET;
+      else process.env.PAYPAL_CLIENT_SECRET = paypalSecret;
+      await page.close();
+    }
+  }
   if (process.env.PAYMENT_PROVIDERS_WORKSPACE) {
     const page = await context.newPage();
     page.setDefaultTimeout(15000);
@@ -922,7 +995,7 @@ try {
     console.log(JSON.stringify(row));
     await writeFile(join(output,'results.json'),JSON.stringify(results,null,2));
   }
-  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE || process.env.PRODUCT_SWATCH_WORKSPACE || process.env.EDITOR_MOBILE_LAYOUT || process.env.APP_INSTALL_WORKSPACE || process.env.ORDER_ACTIONS_WORKSPACE || process.env.PAYMENT_PROVIDERS_WORKSPACE,'No matching routes');
+  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE || process.env.PRODUCT_SWATCH_WORKSPACE || process.env.EDITOR_MOBILE_LAYOUT || process.env.APP_INSTALL_WORKSPACE || process.env.ORDER_ACTIONS_WORKSPACE || process.env.PAYMENT_PROVIDERS_WORKSPACE || process.env.PLAN_PAYMENT_WORKSPACE,'No matching routes');
   assert.equal(results.filter(r=>r.issues.length).length,0);
   if (process.env.EDITOR_ELEMENTS) {
     const { checkEditorElements } = await import('./store-editor-interactions.mjs');

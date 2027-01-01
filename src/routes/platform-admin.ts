@@ -3,6 +3,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import { resolveTxt } from 'node:dns/promises';
 import { sql } from 'kysely';
 import { z } from 'zod';
+import { planProviderKeys } from '../payments/plan-checkout.js';
 import { randomUUID } from 'node:crypto';
 import type { Db } from '../db/index.js';
 import { getStoredObject, getSupabaseStorage, newStorageObjectKey } from '../object-storage.js';
@@ -350,9 +351,12 @@ export const platformAdminRoutes: FastifyPluginAsync<{ db: Db }> = async (app, {
   app.get('/platform/settings', { preHandler: requirePlatformPermission(db, 'platform.settings.manage') }, async () => ({ settings: await db.selectFrom('platform_settings').select(['setting_key','value','updated_at']).where('setting_key', 'not like', 'announcement.design.%').orderBy('setting_key').execute() }));
   app.put('/platform/settings', { preHandler: requirePlatformPermission(db, 'platform.settings.manage') }, async (req) => {
     const body = z.object({ values: z.record(z.string(), z.unknown()).refine((values) => Object.keys(values).length <= 30) }).parse(req.body);
-    const allowed = new Set([appearanceKey, 'general.supportEmail','general.supportWhatsAppNumber','registration.enabled','themes.publishingEnabled']);
+    const allowed = new Set([appearanceKey, 'general.supportEmail','general.supportWhatsAppNumber','registration.enabled','themes.publishingEnabled', ...Object.values(planProviderKeys)]);
     const entries = Object.entries(body.values);
     if (entries.some(([key]) => !allowed.has(key))) throw Object.assign(new Error('unsupported_setting'), { statusCode: 400 });
+    for (const key of Object.values(planProviderKeys)) {
+      if (Object.hasOwn(body.values, key)) z.boolean().parse(body.values[key]);
+    }
     if (Object.hasOwn(body.values, appearanceKey)) platformAppearance.parse(body.values[appearanceKey]);
     const whatsapp = body.values['general.supportWhatsAppNumber'];
     if (whatsapp !== undefined && (typeof whatsapp !== 'string' || (whatsapp !== '' && !/^\+?[1-9]\d{6,14}$/.test(whatsapp)))) throw Object.assign(new Error('invalid_support_whatsapp_number'), { statusCode: 400 });
