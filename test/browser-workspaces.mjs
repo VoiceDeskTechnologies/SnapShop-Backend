@@ -117,6 +117,43 @@ try {
     }
   }
   assert.deepEqual(routes.map(r=>r.key).sort(),Object.keys(headings).sort());
+  if (process.env.ORDER_ACTIONS_WORKSPACE) {
+    const { items: [variant] } = await request(base + '/order-products');
+    const { order } = await request(base + '/orders', { items: [{ variantId: variant.variant_id, quantity: 1 }] });
+    const mobile = await context.newPage();
+    mobile.setDefaultTimeout(15000);
+    try {
+      await mobile.goto(origin + '/orders');
+      const orderActions = mobile.getByRole('button', { name: 'Actions for order #' + order.order_number, exact: true });
+      const dialog = mobile.getByRole('dialog', { name: 'Order #' + order.order_number + ' actions' });
+      await orderActions.click();
+      await dialog.getByRole('button', { name: 'Mark paid', exact: true }).waitFor();
+      assert.equal(await dialog.getByRole('button', { name: 'Delete order', exact: true }).count(), 0);
+      mobile.once('dialog', prompt => prompt.accept());
+      await dialog.getByRole('button', { name: 'Cancel order', exact: true }).click();
+      await mobile.waitForURL(url => url.pathname === '/orders/' + order.id && url.searchParams.get('cancelled') === '1');
+      await mobile.goto(origin + '/orders');
+      await orderActions.click();
+      mobile.once('dialog', prompt => prompt.dismiss());
+      await dialog.getByRole('button', { name: 'Delete order', exact: true }).click();
+      await dialog.getByRole('button', { name: 'Delete order', exact: true }).waitFor();
+      mobile.once('dialog', prompt => prompt.accept());
+      await dialog.getByRole('button', { name: 'Delete order', exact: true }).click();
+      await orderActions.waitFor({ state: 'detached' });
+      await dialog.waitFor({ state: 'hidden' });
+
+      await mobile.setViewportSize({ width: 1440, height: 900 });
+      await mobile.getByRole('button', { name: 'Actions for order #1005', exact: true }).click();
+      const paidActions = mobile.getByRole('dialog', { name: 'Order #1005 actions' });
+      await paidActions.getByRole('link', { name: 'View order' }).waitFor();
+      assert.equal(await paidActions.getByRole('button', { name: 'Delete order', exact: true }).count(), 0);
+      await mobile.keyboard.press('Escape');
+      await paidActions.waitFor({ state: 'hidden' });
+      console.log('Order actions passed on mobile and desktop, including cancellation, confirmed deletion and paid-order protection.');
+    } finally {
+      await mobile.close();
+    }
+  }
   if (process.env.APP_INSTALL_WORKSPACE) {
     const page = await context.newPage();
     page.setDefaultTimeout(15000);
@@ -823,7 +860,7 @@ try {
     console.log(JSON.stringify(row));
     await writeFile(join(output,'results.json'),JSON.stringify(results,null,2));
   }
-  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE || process.env.PRODUCT_SWATCH_WORKSPACE || process.env.EDITOR_MOBILE_LAYOUT || process.env.APP_INSTALL_WORKSPACE,'No matching routes');
+  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE || process.env.PRODUCT_SWATCH_WORKSPACE || process.env.EDITOR_MOBILE_LAYOUT || process.env.APP_INSTALL_WORKSPACE || process.env.ORDER_ACTIONS_WORKSPACE,'No matching routes');
   assert.equal(results.filter(r=>r.issues.length).length,0);
   if (process.env.EDITOR_ELEMENTS) {
     const { checkEditorElements } = await import('./store-editor-interactions.mjs');

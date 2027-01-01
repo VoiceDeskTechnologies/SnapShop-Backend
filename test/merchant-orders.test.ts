@@ -48,12 +48,29 @@ it('tracks manual orders from creation to payment, split shipment and cancellati
     await t.db.updateTable('orders').set({ payment_method: null }).where('id', '=', legacy).execute();
     const legacyUrl = base + '/orders/' + legacy;
     expect((await confirm(legacyUrl)).json().error).toBe('insufficient_inventory');
+    const remove = (path: string) => t.app.inject({ method: 'DELETE', headers, url: path });
+    expect((await remove(legacyUrl)).statusCode).toBe(409);
+    expect((await remove(url)).statusCode).toBe(409);
     const cancel = await t.app.inject({ method: 'POST', headers, url: legacyUrl + '/cancel' });
     expect(cancel.statusCode, cancel.body).toBe(200);
     expect((await confirm(legacyUrl)).statusCode).toBe(409);
     expect((await t.app.inject({ method: 'GET', headers, url: legacyUrl })).json().order.cancelled_at).toBeTruthy();
     expect(await stock()).toBe(1);
     expect((await t.app.inject({ method: 'GET', headers, url: base + '/orders' })).json().total).toBe(3);
+    const listing = await t.app.inject({ method: 'GET', headers, url: base + '/orders' });
+    expect(listing.json().canManage).toBe(true);
+    expect(listing.json().items.find((item: { id: string }) => item.id === legacy)).toMatchObject({ can_delete: true });
+    const online = await t.db.insertInto('orders').values({
+      store_id: store, order_number: 9999, currency: 'USD', total_cents: 0,
+      subtotal_cents: 0, discount_cents: 0, shipping_cents: 0, tax_cents: 0,
+      status: 'cancelled', payment_status: 'voided', fulfilment_status: 'unfulfilled',
+    }).returning('id').executeTakeFirstOrThrow();
+    expect((await remove(base + '/orders/' + online.id)).statusCode).toBe(409);
+    expect((await remove('/v1/stores/' + other + '/orders/' + legacy)).statusCode).toBe(404);
+    expect((await remove(legacyUrl)).statusCode).toBe(204);
+    expect((await t.app.inject({ method: 'GET', headers, url: legacyUrl })).statusCode).toBe(404);
+    expect(await stock()).toBe(1);
+    expect(await t.db.selectFrom('audit_logs').select('action').where('entity_id', '=', legacy).where('action', '=', 'order.deleted').executeTakeFirst()).toEqual({ action: 'order.deleted' });
     const report = await t.app.inject({ method: 'GET', headers, url: base + '/orders/payment-review' });
     expect(report.json()).toMatchObject({ checked: 0, flagged: 0, totals: [], items: [] });
   } finally {

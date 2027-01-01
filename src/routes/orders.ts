@@ -8,11 +8,17 @@ import { paymentReview } from '../payments/review.js';
 import { sendOrderEmail, type OrderEmailKey } from '../order-email.js';
 
 // Earlier dashboard orders only recorded their origin in the audit log.
-const methodExpression = sql<string | null>`coalesce(orders.payment_method, case when exists (
+const createdManually = sql<boolean>`exists (
   select 1 from audit_logs a where a.store_id = orders.store_id and a.entity_type = 'order'
     and a.entity_id = orders.id::text and a.action = 'order.created_manually'
-) then 'Manual' end)`;
+  )`;
+const methodExpression = sql<string | null>`coalesce(orders.payment_method, case when ${createdManually} then 'Manual' end)`;
 const paymentMethod = methodExpression.as('payment_method');
+const deletableOrder = sql<boolean>`
+  orders.status = 'cancelled' and orders.payment_status = 'voided' and orders.paid_at is null
+  and orders.fulfilment_status = 'unfulfilled' and coalesce(orders.payment_method, 'Manual') = 'Manual'
+  and ${createdManually}
+`;
 
 const listQuery = z.object({
   q: z.string().trim().max(100).optional(),
@@ -60,6 +66,22 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
     if ('error' in result) return reply.code(result.error === 'order_not_found' ? 404 : 409).send({ error: result.error });
     if (!result.alreadyCancelled) await audit(db, tenant, 'order.cancelled', 'order', result.order.id, { orderNumber: result.order.order_number, reason: 'unpaid_manual_payment' });
     return { ok: true, status: 'cancelled', paymentStatus: 'voided' };
+  });
+
+  app.delete('/stores/:storeId/orders/:orderId', { preHandler: requireStore(db, 'orders:write') }, async (req, reply) => {
+    const tenant = req.tenant!;
+    const { orderId } = z.object({ orderId: z.string().uuid() }).parse(req.params);
+    const status = await db.transaction().execute(async (trx) => {
+      const order = await trx.selectFrom('orders').select(['order_number', deletableOrder.as('can_delete')])
+        .where('store_id', '=', tenant.storeId).where('id', '=', orderId).forUpdate().executeTakeFirst();
+      if (!order) return 404;
+      if (!order.can_delete) return 409;
+      await trx.deleteFrom('orders').where('store_id', '=', tenant.storeId).where('id', '=', orderId).execute();
+      await audit(trx, tenant, 'order.deleted', 'order', orderId, { orderNumber: order.order_number });
+      return 204;
+    });
+    if (status === 204) return reply.code(204).send();
+    return reply.code(status).send({ error: status === 404 ? 'order_not_found' : 'order_cannot_be_deleted' });
   });
 
   app.get('/stores/:storeId/orders/:orderId', { preHandler: requireStore(db, 'orders:read') }, async (req, reply) => {
@@ -225,7 +247,7 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
     const q = listQuery.parse(req.query);
     let query = db
       .selectFrom('orders')
-      .select(['id', 'order_number', 'email', 'customer_note', paymentMethod, 'currency', 'total_cents', 'payment_status', 'fulfilment_status', 'status', 'placed_at'])
+      .select(['id', 'order_number', 'email', 'customer_note', paymentMethod, 'currency', 'total_cents', 'payment_status', 'fulfilment_status', 'status', 'placed_at', deletableOrder.as('can_delete')])
       .where('store_id', '=', storeId)
       .orderBy('placed_at', 'desc')
       .limit(q.limit)
@@ -252,6 +274,6 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
       ]));
     }
     const [rows, count] = await Promise.all([query.execute(), countQuery.executeTakeFirstOrThrow()]);
-    return { items: rows.map((o) => ({ ...o, total_cents: Number(o.total_cents) })), total: Number(count.count), limit: q.limit, offset: q.offset };
+    return { items: rows.map((o) => ({ ...o, total_cents: Number(o.total_cents) })), total: Number(count.count), limit: q.limit, offset: q.offset, canManage: req.tenant!.permissions.has('orders:write') };
   });
 };
