@@ -157,6 +157,22 @@ try {
       await preview.getByText('Excellent tote body', { exact: true }).waitFor();
       assert.equal(await preview.getByText('Unpublished review body', { exact: true }).count(), 0);
       await preview.getByRole('heading', { name: 'You may also like', exact: true }).waitFor();
+      assert.equal(await preview.getByText('No content for this product', { exact: true }).count(), 0);
+      assert.equal(await preview.locator('[data-product-preview-block="vendor"]').count(), 0);
+      const mainProduct = preview.locator('.ssc-product-main');
+      const infoBelow = preview.locator('.ssc-product-below');
+      assert.ok(await mainProduct.evaluate(element => {
+        const image = element.querySelector('.ssc-pdp-main-image').getBoundingClientRect();
+        const link = element.querySelector('.ssc-pdp-back').getBoundingClientRect();
+        return link.bottom <= image.top && Math.abs(link.left - image.left) < 2;
+      }));
+      assert.ok(await infoBelow.evaluate(element => {
+        const main = element.parentElement.querySelector(':scope > .ssc-product-main');
+        const rect = main.getBoundingClientRect();
+        const panels = [...element.querySelectorAll(':scope > section')].map(section => section.getBoundingClientRect());
+        return panels.length === 2 && panels[0].top >= rect.bottom && panels[1].top >= panels[0].bottom &&
+          panels.every(panel => Math.abs(panel.width - rect.width) < 2);
+      }));
 
       const template = editor.getByRole('region', { name: 'Product template' });
       const heading = preview.getByRole('heading', { name: 'Canvas tote', exact: true });
@@ -338,7 +354,23 @@ try {
       await editor.getByText('No published reviews yet.', { exact: true }).waitFor();
       await editor.getByText('Fabric care', { exact: true }).click();
       await editor.getByText('Wash cold and air dry.', { exact: true }).waitFor();
-      console.log('Product template, variant picker styles, publishing, and review moderation passed.');
+      const storeBase = origin + '/shop/' + store.slug;
+      const catalogUrl = storeBase + '/products?q=Linen';
+      await editor.goto(catalogUrl);
+      await editor.getByRole('link', { name: 'Linen shirt', exact: true }).click();
+      await editor.waitForURL(storeBase + '/products/linen-shirt');
+      await editor.getByRole('link', { name: 'Continue shopping', exact: true }).click();
+      await editor.waitForURL(catalogUrl);
+
+      const direct = await context.newPage();
+      try {
+        await direct.goto(storeBase + '/products/canvas-tote');
+        await direct.getByRole('link', { name: 'Continue shopping', exact: true }).click();
+        await direct.waitForURL(storeBase + '/products');
+      } finally {
+        await direct.close();
+      }
+      console.log('Product sections, empty blocks, return navigation, variant picker, and publishing passed.');
     } finally {
       await editor.close();
     }
