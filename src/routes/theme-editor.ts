@@ -172,12 +172,16 @@ export const themeEditorRoutes: FastifyPluginAsync<{ db: Db }> = async (app, { d
     const { storeId } = req.tenant!;
     const loaded = await loadEditorConfig(db, storeId);
     if (!loaded) return reply.code(404).send({ error: 'theme_not_installed' });
+    const installedApps = await db.selectFrom('store_app_installations as installation')
+      .innerJoin('platform_apps as app', 'app.id', 'installation.app_id')
+      .select(['app.slug', 'app.name', 'app.short_description', 'app.icon_key', 'installation.status'])
+      .where('installation.store_id', '=', storeId).where('installation.uninstalled_at', 'is', null)
+      .orderBy('app.name').execute();
     return {
       theme: { id: loaded.row.theme_id, slug: loaded.row.theme_slug, version: loaded.row.theme_version },
       config: loaded.configuration,
-      storefrontApps: await db.selectFrom('store_app_installations as installation').innerJoin('platform_apps as app', 'app.id', 'installation.app_id')
-        .select('app.slug').where('installation.store_id', '=', storeId).where('installation.status', '=', 'installed')
-        .where('installation.uninstalled_at', 'is', null).where('app.slug', 'in', ['wishlist', 'snap-reviews']).execute().then(items => items.map(item => item.slug)),
+      installedApps,
+      storefrontApps: installedApps.filter(item => item.status === 'installed' && ['wishlist', 'snap-reviews'].includes(item.slug)).map(item => item.slug),
       version: Number(loaded.row.version),
       publishedVersion: loaded.row.published_version === null ? null : Number(loaded.row.published_version),
       publishedAt: loaded.row.published_at,

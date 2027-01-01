@@ -117,6 +117,57 @@ try {
     }
   }
   assert.deepEqual(routes.map(r=>r.key).sort(),Object.keys(headings).sort());
+  if (process.env.APP_INSTALL_WORKSPACE) {
+    const page = await context.newPage();
+    page.setDefaultTimeout(15000);
+    const wishlistDetail = origin + '/apps/wishlist';
+    const configurationUrl = base + '/theme-editor/config';
+    try {
+      await page.goto(wishlistDetail);
+      await page.getByRole('checkbox', { name: 'I approve the listed permissions for this store.' }).check();
+      await page.getByRole('button', { name: 'Install App', exact: true }).click();
+      await page.waitForURL(url => url.pathname === '/online-store/editor' && url.searchParams.get('app') === 'wishlist');
+      await page.getByText(/Wishlist was installed/).waitFor();
+      const wishlist = page.getByRole('article', { name: 'Wishlist', exact: true });
+      const reviews = page.getByRole('article', { name: 'Snap Reviews', exact: true });
+      const launcher = wishlist.getByRole('checkbox', { name: 'Wishlist launcher' });
+      assert.equal(await launcher.isChecked(), false);
+      await reviews.getByRole('button', { name: 'Edit product template' }).waitFor();
+
+      const { publishedVersion } = await request(configurationUrl);
+      await launcher.check();
+      for (let attempt = 0; attempt < 40; attempt++) {
+        const { config } = await request(configurationUrl);
+        if (config.appEmbeds.some(embed => embed.appId === 'wishlist' && embed.enabled)) break;
+        await pause(250);
+      }
+      const draft = await request(configurationUrl);
+      assert.ok(draft.config.appEmbeds.some(embed => embed.appId === 'wishlist' && embed.enabled));
+      assert.equal(draft.publishedVersion, publishedVersion);
+
+      await page.goto(wishlistDetail);
+      await page.getByRole('link', { name: 'View in website editor' }).click();
+      await wishlist.waitFor();
+      assert.equal(await launcher.isChecked(), true);
+      await reviews.getByRole('button', { name: 'Edit product template' }).click();
+      await page.getByRole('button', { name: 'Canvas tote', exact: true }).first().waitFor();
+
+      await page.goto(wishlistDetail);
+      const uninstall = page.getByRole('button', { name: 'Uninstall app', exact: true });
+      page.once('dialog', dialog => dialog.dismiss());
+      await uninstall.click();
+      await uninstall.waitFor();
+      page.once('dialog', dialog => dialog.accept());
+      await uninstall.click();
+      await page.getByRole('button', { name: 'Install App', exact: true }).waitFor();
+      await page.goto(origin + '/online-store/editor?panel=apps');
+      await reviews.waitFor();
+      assert.equal(await wishlist.count(), 0);
+      console.log('App install opens the editor, Wishlist changes stay in draft, and App Store uninstall removes the app.');
+    } finally {
+      await page.close();
+    }
+  }
   if (process.env.EDITOR_MOBILE_LAYOUT) {
     const configurationUrl = base + '/theme-editor/config';
     const { config, version } = await request(configurationUrl);
@@ -772,7 +823,7 @@ try {
     console.log(JSON.stringify(row));
     await writeFile(join(output,'results.json'),JSON.stringify(results,null,2));
   }
-  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE || process.env.PRODUCT_SWATCH_WORKSPACE || process.env.EDITOR_MOBILE_LAYOUT,'No matching routes');
+  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE || process.env.PRODUCT_SWATCH_WORKSPACE || process.env.EDITOR_MOBILE_LAYOUT || process.env.APP_INSTALL_WORKSPACE,'No matching routes');
   assert.equal(results.filter(r=>r.issues.length).length,0);
   if (process.env.EDITOR_ELEMENTS) {
     const { checkEditorElements } = await import('./store-editor-interactions.mjs');
