@@ -2,23 +2,17 @@ import type { FastifyPluginAsync } from 'fastify';
 import { sql } from 'kysely';
 import { z } from 'zod';
 import type { Db } from '../db/index.js';
-import { audit, requireStore } from '../tenant.js';
+import { audit, requireStore, type Tenant } from '../tenant.js';
 import { decrementInventory } from '../inventory.js';
 import { paymentReview } from '../payments/review.js';
 import { sendOrderEmail, type OrderEmailKey } from '../order-email.js';
 
 // Earlier dashboard orders only recorded their origin in the audit log.
-const createdManually = sql<boolean>`exists (
+const methodExpression = sql<string | null>`coalesce(orders.payment_method, case when exists (
   select 1 from audit_logs a where a.store_id = orders.store_id and a.entity_type = 'order'
     and a.entity_id = orders.id::text and a.action = 'order.created_manually'
-  )`;
-const methodExpression = sql<string | null>`coalesce(orders.payment_method, case when ${createdManually} then 'Manual' end)`;
+) then 'Manual' end)`;
 const paymentMethod = methodExpression.as('payment_method');
-const deletableOrder = sql<boolean>`
-  orders.status = 'cancelled' and orders.payment_status = 'voided' and orders.paid_at is null
-  and orders.fulfilment_status = 'unfulfilled' and coalesce(orders.payment_method, 'Manual') = 'Manual'
-  and ${createdManually}
-`;
 
 const listQuery = z.object({
   q: z.string().trim().max(100).optional(),
@@ -43,6 +37,24 @@ const fulfillBody = z.object({
   trackingNumber: z.string().trim().max(120).optional().default(''),
   trackingUrl: z.string().trim().max(2000).url().regex(/^https?:\/\//i).optional().or(z.literal('')).default(''),
 }).refine((value) => new Set(value.items.map((item) => item.orderItemId)).size === value.items.length, 'duplicate_order_item');
+
+async function deleteOrders(db: Db, tenant: Tenant, orderIds: string[]) {
+  const ids = [...new Set(orderIds.map(id => id.toLowerCase()))];
+  return db.transaction().execute(async (trx) => {
+    const orders = await trx.selectFrom('orders').select(['id', 'order_number', 'deleted_at'])
+      .where('store_id', '=', tenant.storeId).where('id', 'in', ids).orderBy('id').forUpdate().execute();
+    if (orders.length !== ids.length) return null;
+    const active = orders.filter(order => !order.deleted_at);
+    if (active.length) {
+      await trx.updateTable('orders').set({ deleted_at: new Date() })
+        .where('store_id', '=', tenant.storeId).where('id', 'in', active.map(order => order.id)).execute();
+      for (const order of active) {
+        await audit(trx, tenant, 'order.deleted', 'order', order.id, { orderNumber: order.order_number });
+      }
+    }
+    return active.length;
+  });
+}
 
 export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionKey?: string }> = async (app, { db, appCredentialsEncryptionKey }) => {
   app.get('/stores/:storeId/orders/payment-review', { preHandler: requireStore(db, 'orders:read') }, async (req, reply) => {
@@ -69,19 +81,17 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
   });
 
   app.delete('/stores/:storeId/orders/:orderId', { preHandler: requireStore(db, 'orders:write') }, async (req, reply) => {
-    const tenant = req.tenant!;
     const { orderId } = z.object({ orderId: z.string().uuid() }).parse(req.params);
-    const status = await db.transaction().execute(async (trx) => {
-      const order = await trx.selectFrom('orders').select(['order_number', deletableOrder.as('can_delete')])
-        .where('store_id', '=', tenant.storeId).where('id', '=', orderId).forUpdate().executeTakeFirst();
-      if (!order) return 404;
-      if (!order.can_delete) return 409;
-      await trx.deleteFrom('orders').where('store_id', '=', tenant.storeId).where('id', '=', orderId).execute();
-      await audit(trx, tenant, 'order.deleted', 'order', orderId, { orderNumber: order.order_number });
-      return 204;
-    });
-    if (status === 204) return reply.code(204).send();
-    return reply.code(status).send({ error: status === 404 ? 'order_not_found' : 'order_cannot_be_deleted' });
+    const deleted = await deleteOrders(db, req.tenant!, [orderId]);
+    if (deleted === null) return reply.code(404).send({ error: 'order_not_found' });
+    return reply.code(204).send();
+  });
+
+  app.post('/stores/:storeId/orders/bulk-delete', { preHandler: requireStore(db, 'orders:write') }, async (req, reply) => {
+    const { orderIds } = z.object({ orderIds: z.array(z.string().uuid()).min(1).max(100) }).parse(req.body);
+    const deleted = await deleteOrders(db, req.tenant!, orderIds);
+    if (deleted === null) return reply.code(404).send({ error: 'order_not_found' });
+    return { deleted };
   });
 
   app.get('/stores/:storeId/orders/:orderId', { preHandler: requireStore(db, 'orders:read') }, async (req, reply) => {
@@ -247,12 +257,12 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
     const q = listQuery.parse(req.query);
     let query = db
       .selectFrom('orders')
-      .select(['id', 'order_number', 'email', 'customer_note', paymentMethod, 'currency', 'total_cents', 'payment_status', 'fulfilment_status', 'status', 'placed_at', deletableOrder.as('can_delete')])
-      .where('store_id', '=', storeId)
+      .select(['id', 'order_number', 'email', 'customer_note', paymentMethod, 'currency', 'total_cents', 'payment_status', 'fulfilment_status', 'status', 'placed_at'])
+      .where('store_id', '=', storeId).where('deleted_at', 'is', null)
       .orderBy('placed_at', 'desc')
       .limit(q.limit)
       .offset(q.offset);
-    let countQuery = db.selectFrom('orders').select((eb) => eb.fn.countAll<number>().as('count')).where('store_id', '=', storeId);
+    let countQuery = db.selectFrom('orders').select((eb) => eb.fn.countAll<number>().as('count')).where('store_id', '=', storeId).where('deleted_at', 'is', null);
     if (q.status) query = query.where('status', '=', q.status);
     if (q.paymentStatus) query = query.where('payment_status', '=', q.paymentStatus);
     if (q.fulfilmentStatus) query = query.where('fulfilment_status', '=', q.fulfilmentStatus);

@@ -160,6 +160,7 @@ export interface OrdersTable {
   fulfilment_status: string;
   status: string;
   placed_at: Generated<Date>;
+  deleted_at: Generated<Date | null>;
 }
 
 export interface OrderItemsTable {

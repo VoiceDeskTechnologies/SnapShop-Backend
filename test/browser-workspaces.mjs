@@ -124,32 +124,46 @@ try {
     mobile.setDefaultTimeout(15000);
     try {
       await mobile.goto(origin + '/orders');
-      const orderActions = mobile.getByRole('button', { name: 'Actions for order #' + order.order_number, exact: true });
-      const dialog = mobile.getByRole('dialog', { name: 'Order #' + order.order_number + ' actions' });
-      await orderActions.click();
-      await dialog.getByRole('button', { name: 'Mark paid', exact: true }).waitFor();
-      assert.equal(await dialog.getByRole('button', { name: 'Delete order', exact: true }).count(), 0);
-      mobile.once('dialog', prompt => prompt.accept());
-      await dialog.getByRole('button', { name: 'Cancel order', exact: true }).click();
-      await mobile.waitForURL(url => url.pathname === '/orders/' + order.id && url.searchParams.get('cancelled') === '1');
-      await mobile.goto(origin + '/orders');
-      await orderActions.click();
+      const selection = mobile.getByRole('checkbox', { name: 'Select order #' + order.order_number, exact: true });
+      const all = mobile.getByRole('checkbox', { name: 'Select all orders on this page', exact: true });
+      await selection.check();
+      await mobile.getByText('1 selected', { exact: true }).waitFor();
+      assert.equal(await all.evaluate(input => input.indeterminate), true);
+      await mobile.getByRole('button', { name: 'Clear selection' }).click();
+      assert.equal(await selection.isChecked(), false);
+      await all.check();
+      await mobile.getByText('2 selected', { exact: true }).waitFor();
+
+      const deleteSelected = mobile.getByRole('button', { name: 'Delete selected', exact: true });
       mobile.once('dialog', prompt => prompt.dismiss());
-      await dialog.getByRole('button', { name: 'Delete order', exact: true }).click();
-      await dialog.getByRole('button', { name: 'Delete order', exact: true }).waitFor();
-      mobile.once('dialog', prompt => prompt.accept());
-      await dialog.getByRole('button', { name: 'Delete order', exact: true }).click();
-      await orderActions.waitFor({ state: 'detached' });
-      await dialog.waitFor({ state: 'hidden' });
+      await deleteSelected.click();
+      await selection.waitFor();
 
       await mobile.setViewportSize({ width: 1440, height: 900 });
-      await mobile.getByRole('button', { name: 'Actions for order #1005', exact: true }).click();
-      const paidActions = mobile.getByRole('dialog', { name: 'Order #1005 actions' });
-      await paidActions.getByRole('link', { name: 'View order' }).waitFor();
-      assert.equal(await paidActions.getByRole('button', { name: 'Delete order', exact: true }).count(), 0);
-      await mobile.keyboard.press('Escape');
-      await paidActions.waitFor({ state: 'hidden' });
-      console.log('Order actions passed on mobile and desktop, including cancellation, confirmed deletion and paid-order protection.');
+      const paidAction = mobile.getByRole('button', { name: 'Actions for order #1005', exact: true });
+      await paidAction.click();
+      const paidDialog = mobile.getByRole('dialog', { name: 'Order #1005 actions' });
+      const deletePaid = paidDialog.getByRole('button', { name: 'Delete order', exact: true });
+      mobile.once('dialog', prompt => prompt.accept());
+      await deletePaid.click();
+      await paidAction.waitFor({ state: 'hidden' });
+      await paidDialog.waitFor({ state: 'hidden' });
+      await mobile.getByText('1 selected', { exact: true }).waitFor();
+
+      const { order: second } = await request(base + '/orders', { items: [{ variantId: variant.variant_id, quantity: 1 }] });
+      await mobile.reload();
+      await all.check();
+      await mobile.getByText('2 selected', { exact: true }).waitFor();
+      mobile.once('dialog', prompt => prompt.accept());
+      await deleteSelected.click();
+      await mobile.getByRole('heading', { name: 'No orders yet' }).waitFor();
+      const listed = await request(base + '/orders');
+      assert.equal(listed.total, 0);
+      const retained = await request(base + '/orders/' + orderId);
+      assert.equal(retained.order.payment_status, 'paid');
+      assert.ok(retained.order.deleted_at);
+      assert.ok((await request(base + '/orders/' + second.id)).order.deleted_at);
+      console.log('Order selection, paid-order deletion and bulk deletion passed across mobile and desktop.');
     } finally {
       await mobile.close();
     }
