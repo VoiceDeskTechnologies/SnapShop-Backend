@@ -1,12 +1,16 @@
 import { sql } from 'kysely';
 import type { Db } from './db/index.js';
 
-export async function publishedProductReviews(db: Db, storeId: string, productId: string) {
-  const installation = await db.selectFrom('store_app_installations as i')
+export function productReviewsInstallation(db: Db, storeId: string) {
+  return db.selectFrom('store_app_installations as i')
     .innerJoin('platform_apps as a', 'a.id', 'i.app_id')
     .select('i.id').where('i.store_id', '=', storeId)
     .where('i.status', '=', 'installed').where('i.uninstalled_at', 'is', null)
     .where('a.slug', '=', 'snap-reviews').executeTakeFirst();
+}
+
+export async function publishedProductReviews(db: Db, storeId: string, productId: string) {
+  const installation = await productReviewsInstallation(db, storeId);
   if (!installation) return null;
 
   type Review = { id: string; title: string; body: string; rating: number };

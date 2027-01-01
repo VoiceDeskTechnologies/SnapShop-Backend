@@ -11,7 +11,7 @@ const pageBodySection = (section: z.infer<typeof ThemeConfigurationSchema>['temp
 
 const pageLayoutKey = /^layout:(products|collections|search|policy(?::[a-z0-9-]{1,80})?|about|faq|shipping|checkout|missing):(before|after)$/;
 const presentationKey = /^(layout:(products|collections|search|policy(?::[a-z0-9-]{1,80})?|about|faq|shipping|checkout|missing)|cart|password|(blog|article):[a-z0-9-]+|(product|collection)(:custom:[a-zA-Z0-9_-]+)?)$/;
-const productBlockIds = ['browse', 'vendor', 'title', 'rating', 'price', 'options', 'inventory', 'quantity', 'purchase', 'description', 'tags', 'delivery', 'reviews', 'recommendations'] as const;
+const productBlockIds = ['browse', 'vendor', 'title', 'rating', 'price', 'options', 'sku', 'inventory', 'quantity', 'purchase', 'description', 'tags', 'delivery', 'accordion', 'badges', 'embed', 'reviews', 'recommendations', 'recent', 'usp'] as const;
 const productColor = z.string().regex(/^#[0-9a-fA-F]{6}$/);
 const pagePresentation = z.record(z.string().regex(presentationKey), z.object({
   scheme: z.string().max(80).optional(),
@@ -24,7 +24,8 @@ const pagePresentation = z.record(z.string().regex(presentationKey), z.object({
   productBlocks: z.array(z.object({
     id: z.enum(productBlockIds),
     enabled: z.boolean(),
-  }).strict()).max(14).refine(blocks => new Set(blocks.map(block => block.id)).size === blocks.length).optional(),
+    removed: z.boolean().optional(),
+  }).strict()).max(productBlockIds.length).refine(blocks => new Set(blocks.map(block => block.id)).size === blocks.length).optional(),
   productStyles: z.partialRecord(z.enum(['gallery', ...productBlockIds]), z.object({
     color: productColor.optional(),
     background: productColor.optional(),
@@ -34,7 +35,32 @@ const pagePresentation = z.record(z.string().regex(presentationKey), z.object({
     alignment: z.enum(['start', 'center', 'end']).optional(),
     imageFit: z.enum(['contain', 'cover']).optional(),
     imageRatio: z.enum(['square', 'portrait', 'landscape']).optional(),
+    mode: z.string().max(30).optional(),
+    label: z.string().max(120).optional(),
+    body: z.string().max(8000).optional(),
+    source: z.string().max(120).optional(),
+    icon: z.enum(['truck', 'ruler', 'leaf', 'heart']).optional(),
+    accent: productColor.optional(),
+    secondary: z.boolean().optional(),
+    compact: z.boolean().optional(),
+    enabled: z.boolean().optional(),
+    count: z.number().int().min(0).max(99).optional(),
+    columns: z.number().int().min(2).max(5).optional(),
+    lineHeight: z.number().int().min(90).max(180).optional(),
+    swatches: z.enum(['text', 'color', 'image']).optional(),
+    unavailable: z.enum(['cross', 'hide']).optional(),
+    giftProduct: z.string().max(120).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional(),
   }).strict()).optional(),
+  productMedia: z.object({
+    width: z.enum(['45', '55', '65']).optional(),
+    position: z.enum(['left', 'right']).optional(),
+    gallery: z.enum(['stacked', 'grid', 'bottom', 'left']).optional(),
+    mobile: z.enum(['thumbnails', 'hidden', 'dots']).optional(),
+    zoom: z.enum(['lightbox', 'hover', 'none']).optional(),
+    sticky: z.boolean().optional(),
+    paddingTop: z.number().int().min(0).max(100).optional(),
+    paddingBottom: z.number().int().min(0).max(100).optional(),
+  }).strict().optional(),
 }).strict());
 
 function draftPatch(config: z.infer<typeof ThemeConfigurationSchema>) {

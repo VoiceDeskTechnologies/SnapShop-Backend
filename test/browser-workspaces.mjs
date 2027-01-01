@@ -120,6 +120,11 @@ try {
   if (process.env.PRODUCT_TEMPLATE_WORKSPACE) {
     const related = await request(base + '/products', { title: 'Linen shirt', priceCents: 4500, status: 'active', quantity: 5 });
     assert.ok(related.id);
+    await request(base + '/products/' + related.id + '/variants', { variants: [
+      { title: 'Small', priceCents: 4500, quantity: 5, options: { Size: 'S' } },
+      { title: 'Medium', priceCents: 4900, quantity: 3, options: { Size: 'M' } },
+      { title: 'Large', priceCents: 5300, quantity: 0, options: { Size: 'L' } },
+    ] }, 'PUT');
     const installation = await sql('select id from store_app_installations where store_id=$1 and app_id=$2', storeId, app.id);
     const reviewPath = base + '/apps/installations/' + installation.id + '/records';
     for (const [status, title, rating] of [['published', 'Excellent tote', 4], ['pending', 'Unpublished review', 1]]) {
@@ -127,6 +132,12 @@ try {
         productId, customerEmail: 'private-buyer@example.test', rating, review: title + ' body',
       } });
     }
+    const configurationUrl = base + '/theme-editor/config';
+    const { config, version } = await request(configurationUrl);
+    config.settings.themeStudio = { ...config.settings.themeStudio, metafields: [
+      { key: 'custom.fabric_care', name: 'Fabric care', resource: 'product', type: 'text', values: { 'canvas-tote': 'Spot clean the canvas.' } },
+    ] };
+    await request(configurationUrl, { config, expectedVersion: version }, 'PUT');
     const detail = await request(base + '/products/' + productId);
     assert.equal(detail.reviews.count, 1);
     assert.equal(detail.reviews.average, 4);
@@ -176,6 +187,15 @@ try {
       assert.equal(await preview.locator('.ssc-pdp-main-image').evaluate(image => getComputedStyle(image).aspectRatio), '4 / 3');
 
       await template.getByRole('button', { name: 'Product layout', exact: true }).click();
+      await productSettings.getByLabel('Media width on desktop').selectOption('65');
+      const mediaLayout = preview.locator('.ssc-pdp[data-custom-media]');
+      await mediaLayout.waitFor();
+      assert.ok(await mediaLayout.evaluate(layout => {
+        const gallery = layout.querySelector('.ssc-pdp-gallery');
+        return Math.abs(gallery.getBoundingClientRect().width / layout.getBoundingClientRect().width - .65) < .03;
+      }));
+      await productSettings.getByLabel('Gallery arrangement').selectOption('grid');
+      await preview.locator('[data-gallery-arrangement="grid"]').waitFor();
       await productSettings.getByLabel('Product gallery layout').selectOption('stacked');
       await preview.locator('[data-product-gallery="stacked"]').waitFor();
       await productSettings.getByRole('button', { name: 'Back to sections' }).click();
@@ -201,8 +221,57 @@ try {
       await heading.click();
       await productSettings.getByRole('button', { name: 'Back to sections' }).click();
 
-      const stars = template.locator('[data-product-block="rating"]');
-      await stars.dragTo(editor.locator('[data-product-block="title"]'));
+      const previewProduct = editor.getByLabel('Preview product');
+      await previewProduct.selectOption({ label: 'Linen shirt' });
+      const sample = preview.locator('[data-product-preview-block="title"]').getByRole('heading', { name: 'Linen shirt', exact: true });
+      await sample.waitFor();
+      assert.deepEqual(await sample.evaluate(titleDesign), expectedTitleDesign);
+
+      await template.getByRole('button', { name: 'Variant picker', exact: true }).click();
+      const pickerStyle = productSettings.getByLabel('Picker style');
+      await pickerStyle.selectOption({ label: 'Square buttons' });
+      const squareOption = preview.locator('[data-picker-style="square"]').getByRole('button', { name: 'S', exact: true });
+      await squareOption.waitFor();
+      assert.equal(await squareOption.evaluate(el => getComputedStyle(el).borderTopLeftRadius), '5px');
+
+      await pickerStyle.selectOption({ label: 'Dropdown' });
+      const dropdown = preview.getByRole('combobox', { name: 'Size', exact: true });
+      await dropdown.waitFor();
+      assert.equal(await dropdown.getByRole('option', { name: 'L (sold out)', exact: true }).isDisabled(), true);
+      await inspect.click();
+      await dropdown.selectOption('M');
+      assert.match(await preview.locator('.ssc-pdp-price').textContent(), /49\.00/);
+
+      await inspect.click();
+      await pickerStyle.selectOption({ label: 'Pill buttons' });
+      const pillOption = preview.locator('[data-picker-style="pills"]').getByRole('button', { name: 'M', exact: true });
+      await pillOption.waitFor();
+      assert.equal(await pillOption.evaluate(el => getComputedStyle(el).borderTopLeftRadius), '999px');
+      assert.equal(await pillOption.getAttribute('aria-pressed'), 'true');
+      await productSettings.getByRole('button', { name: 'Back to sections' }).click();
+
+      await previewProduct.selectOption({ label: 'Canvas tote' });
+      await preview.locator('[data-product-preview-block="title"]').getByRole('heading', { name: 'Canvas tote', exact: true }).waitFor();
+
+      await template.getByLabel('Add product block', { exact: true }).selectOption('accordion');
+      await productSettings.getByLabel('Row heading').fill('Fabric care');
+      await productSettings.getByRole('textbox', { name: 'Fallback content', exact: true }).fill('Wash cold and air dry.');
+      await productSettings.getByLabel('Dynamic content source').selectOption('metafield.product.custom.fabric_care');
+      await preview.getByText('Fabric care', { exact: true }).waitFor();
+      await productSettings.getByRole('button', { name: 'Back to sections' }).click();
+
+      const stars = preview.locator('[data-product-preview-block="rating"]');
+      await stars.hover();
+      const handle = stars.locator('[draggable]');
+      await handle.hover();
+      const handleBox = await handle.boundingBox();
+      const destination = await preview.locator('[data-product-preview-block="title"]').boundingBox();
+      assert.ok(handleBox && destination);
+      await editor.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + handleBox.height / 2);
+      await editor.mouse.down();
+      await editor.mouse.move(destination.x + 30, destination.y + 4, { steps: 10 });
+      await editor.mouse.move(destination.x + 34, destination.y + 5);
+      await editor.mouse.up();
       await editor.waitForFunction(() => {
         const rating = document.querySelector('[data-product-block="rating"]');
         const title = document.querySelector('[data-product-block="title"]');
@@ -210,10 +279,17 @@ try {
       });
       const previewRating = preview.locator('.ssc-pdp-info').getByRole('img', { name: '4 out of 5 stars' });
       await previewRating.waitFor();
-      await template.getByRole('button', { name: 'Hide Star rating', exact: true }).click();
+      await stars.hover();
+      await stars.getByRole('button', { name: 'Hide Star rating', exact: true }).click();
       await previewRating.waitFor({ state: 'detached' });
       await template.getByRole('button', { name: 'Show Star rating', exact: true }).click();
       await previewRating.waitFor();
+      await template.getByRole('button', { name: 'Quantity selector', exact: true }).click();
+      await productSettings.getByLabel('Place beside Add to cart when adjacent').check();
+      await preview.locator('[data-inline-quantity] [data-product-inline="quantity"]').waitFor();
+      await template.getByRole('button', { name: 'Buy buttons', exact: true }).click();
+      await productSettings.getByLabel('Gift card product').selectOption({ label: 'Linen shirt' });
+      await preview.getByRole('link', { name: 'Shop gift cards', exact: true }).waitFor();
       await editor.getByRole('button', { name: 'Publish', exact: true }).click();
       await editor.getByText('Storefront published.', { exact: true }).first().waitFor();
       await editor.reload();
@@ -231,16 +307,38 @@ try {
       assert.deepEqual(await editor.getByRole('heading', { name: 'Canvas tote', exact: true }).evaluate(titleDesign), expectedTitleDesign);
       await editor.locator('[data-product-gallery="stacked"]').waitFor();
       assert.equal(await editor.locator('[data-product-preview-block]').count(), 0);
+      await editor.locator('[data-inline-quantity] [data-product-inline="purchase"]').waitFor();
+      assert.ok((await editor.getByRole('link', { name: 'Shop gift cards', exact: true }).getAttribute('href')).endsWith('/products/linen-shirt'));
       const info = editor.locator('.ssc-pdp-info');
       const rating = info.getByRole('img', { name: '4 out of 5 stars' });
       await rating.waitFor();
       assert.ok(await rating.evaluate(element => Boolean(element.compareDocumentPosition(element.closest('.ssc-pdp-info').querySelector('h1')) & Node.DOCUMENT_POSITION_FOLLOWING)));
       await editor.getByRole('heading', { name: 'Customer reviews', exact: true }).waitFor();
       await editor.getByRole('heading', { name: 'You may also like', exact: true }).waitFor();
+      await editor.getByText('Fabric care', { exact: true }).click();
+      await editor.getByText('Spot clean the canvas.', { exact: true }).waitFor();
+      const reviewSection = editor.locator('#product-reviews');
+      await reviewSection.getByRole('button', { name: 'Write a review', exact: true }).click();
+      await reviewSection.getByLabel('Email address', { exact: true }).fill('storefront-review@example.test');
+      await reviewSection.getByLabel('Review title', { exact: true }).fill('Review from the storefront');
+      await reviewSection.getByLabel('Review', { exact: true }).fill('This review should wait for moderation.');
+      await reviewSection.getByRole('button', { name: 'Submit review', exact: true }).click();
+      await editor.getByText('Your review was submitted for moderation.', { exact: true }).waitFor();
+      const submitted = await sql('select status from store_app_records where store_id=$1 and title=$2', storeId, 'Review from the storefront');
+      assert.equal(submitted.status, 'pending');
+      await editor.reload();
+      assert.equal(await editor.getByText('Review from the storefront', { exact: true }).count(), 0);
       await editor.getByRole('link', { name: /Linen shirt/ }).click();
+      await editor.setViewportSize({ width: 390, height: 844 });
+      const publishedOptions = editor.locator('[data-picker-style="pills"]');
+      await publishedOptions.getByRole('button', { name: 'M', exact: true }).click();
+      assert.match(await editor.locator('.ssc-pdp-price').textContent(), /49\.00/);
+      assert.equal(await publishedOptions.getByRole('button', { name: 'L', exact: true }).isDisabled(), true);
       await editor.getByRole('img', { name: '0 out of 5 stars' }).first().waitFor();
       await editor.getByText('No published reviews yet.', { exact: true }).waitFor();
-      console.log('Product preview inspection, layout and style publishing, and review privacy passed.');
+      await editor.getByText('Fabric care', { exact: true }).click();
+      await editor.getByText('Wash cold and air dry.', { exact: true }).waitFor();
+      console.log('Product template, variant picker styles, publishing, and review moderation passed.');
     } finally {
       await editor.close();
     }

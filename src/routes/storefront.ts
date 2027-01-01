@@ -3,7 +3,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import { sql } from 'kysely';
 import { z } from 'zod';
 import type { Db } from '../db/index.js';
-import { publishedProductReviews } from '../product-reviews.js';
+import { productReviewsInstallation, publishedProductReviews } from '../product-reviews.js';
 import { renderLiquidStorefront, THEME_CODE_STARTER, validateThemeTemplate } from '../storefront-liquid.js';
 import { canStoreOperate } from '../subscriptions/access.js';
 import { imageUploadSchema, InvalidImageError, MAX_IMAGE_BASE64, processImage } from '../image-upload.js';
@@ -484,14 +484,39 @@ export const publicStorefrontRoutes: FastifyPluginAsync<{ db: Db }> = async (app
     return reply.code(202).send({ ok: true });
   });
 
-  app.get('/public/stores/:slug/products/:handle/reviews', async (req, reply) => {
-    const { slug, handle } = z.object({ slug: z.string().regex(/^[a-z0-9-]{3,63}$/), handle: z.string().min(1).max(120) }).parse(req.params);
-    const product = await db.selectFrom('products as p').innerJoin('stores as s', 's.id', 'p.store_id')
+  const publicReviewParams = z.object({ slug: z.string().regex(/^[a-z0-9-]{3,63}$/), handle: z.string().min(1).max(120) });
+  function reviewProduct({ slug, handle }: z.infer<typeof publicReviewParams>) {
+    return db.selectFrom('products as p').innerJoin('stores as s', 's.id', 'p.store_id')
       .innerJoin('storefronts as f', 'f.store_id', 's.id').select(['p.id', 'p.store_id'])
       .where('s.slug', '=', slug).where('s.status', '=', 'active').where('f.published', 'is not', null)
       .where('p.handle', '=', handle).where('p.status', '=', 'active').executeTakeFirst();
+  }
+
+  app.get('/public/stores/:slug/products/:handle/reviews', async (req, reply) => {
+    const product = await reviewProduct(publicReviewParams.parse(req.params));
     if (!product || !(await canStoreOperate(db, product.store_id))) return reply.code(404).send({ error: 'not_found' });
     return { reviews: await publishedProductReviews(db, product.store_id, product.id) };
+  });
+
+  app.post('/public/stores/:slug/products/:handle/reviews', { bodyLimit: 24000, config: { rateLimit: { max: 60, timeWindow: '1 hour' } } }, async (req, reply) => {
+    const params = publicReviewParams.safeParse(req.params);
+    const body = z.object({
+      email: z.string().trim().email().max(254),
+      title: z.string().trim().min(3).max(100),
+      body: z.string().trim().min(10).max(3000),
+      rating: z.number().int().min(1).max(5),
+    }).strict().safeParse(req.body);
+    if (!params.success || !body.success) return reply.code(400).send({ error: 'invalid_review' });
+    const product = await reviewProduct(params.data);
+    if (!product || !(await canStoreOperate(db, product.store_id))) return reply.code(404).send({ error: 'not_found' });
+    const installation = await productReviewsInstallation(db, product.store_id);
+    if (!installation) return reply.code(404).send({ error: 'not_found' });
+    const { email, title, body: review, rating } = body.data;
+    await db.insertInto('store_app_records').values({
+      store_id: product.store_id, installation_id: installation.id, record_type: 'review', title, status: 'pending',
+      data: { customerEmail: email.toLowerCase(), review, rating, productId: product.id },
+    }).execute();
+    return reply.code(202).send({ ok: true });
   });
 
   app.get('/public/stores/:slug/products/:handle/assets/:assetId', async (req, reply) => {
@@ -631,7 +656,7 @@ export const publicStorefrontRoutes: FastifyPluginAsync<{ db: Db }> = async (app
     const products = await sql<{
       id: string; title: string; handle: string; description: string; seo: Record<string,unknown>; video_asset_id: string | null; model_asset_id: string | null; product_type: 'physical' | 'digital'; vendor: string | null; tags: string[];
       price_cents: string | null; image_id: string | null; image_alt: string | null;
-      variants: { id: string; title: string; sku: string | null; price_cents: string; compare_at_price_cents: string | null; options: Record<string, string>; available: number; image_id: string | null; image_alt: string | null }[];
+      variants: { id: string; title: string; sku: string | null; barcode: string | null; price_cents: string; compare_at_price_cents: string | null; options: Record<string, string>; available: number; image_id: string | null; image_alt: string | null }[];
       images: { id: string; alt: string; position: number }[];
     }>`
       select p.id::text as id, p.title, p.handle, p.description, p.seo,
@@ -640,7 +665,7 @@ export const publicStorefrontRoutes: FastifyPluginAsync<{ db: Db }> = async (app
         p.product_type, p.vendor, p.tags, min(v.price_cents)::text as price_cents,
         i.id::text as image_id, i.alt as image_alt,
         coalesce((select jsonb_agg(jsonb_build_object(
-          'id', pv.id::text, 'title', pv.title, 'sku', pv.sku, 'price_cents', pv.price_cents::text,
+          'id', pv.id::text, 'title', pv.title, 'sku', pv.sku, 'barcode', pv.barcode, 'price_cents', pv.price_cents::text,
           'compare_at_price_cents', pv.compare_at_price_cents::text, 'options', pv.options,
           'available', case when p.product_type = 'digital' then 999 else coalesce((select sum(il.available) from inventory_levels il where il.variant_id = pv.id and il.store_id = p.store_id), 0) end,
           'image_id', pvi.id::text, 'image_alt', pvi.alt
