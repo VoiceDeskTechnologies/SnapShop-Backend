@@ -117,6 +117,60 @@ try {
     }
   }
   assert.deepEqual(routes.map(r=>r.key).sort(),Object.keys(headings).sort());
+  if (process.env.PRODUCT_SWATCH_WORKSPACE) {
+    const { id } = await request(base + '/products', { title: 'Swatch linen', priceCents: 4500, status: 'active', quantity: 5 });
+    await request(base + '/products/' + id + '/variants', { variants: [
+      { title: 'Small', priceCents: 4500, quantity: 5, options: { Size: 'S', Color: 'Sage Green' } },
+      { title: 'Medium', priceCents: 4900, quantity: 3, options: { Size: 'M', Color: 'Lagoon (#178a8d)' } },
+      { title: 'Large', priceCents: 5300, quantity: 0, options: { Size: 'L', Color: 'Dark Slate Blue' } },
+      { title: 'Extra Large', priceCents: 5500, quantity: 2, options: { Size: 'XL', Color: 'Studio Mix' } },
+    ] }, 'PUT');
+    await request(base + '/collections/' + collectionId, { status: 'active', productIds: [id] }, 'PATCH');
+    const configurationUrl = base + '/theme-editor/config';
+    const { config, version } = await request(configurationUrl);
+    config.templates.home = { sections: [{
+      id: 'swatch-products', type: 'featured-products', enabled: true, settings: { heading: 'Shop linen', productHandles: 'swatch-linen', count: 4 }, blocks: [],
+    }] };
+    config.settings.pagePresentation = { product: { productStyles: { options: { mode: 'select', swatches: 'color' } } } };
+    const saved = await request(configurationUrl, { config, expectedVersion: version }, 'PUT');
+    await request(base + '/storefront/publish', { expectedVersion: saved.version });
+    const { slug } = await sql('select slug from stores where id=$1', storeId);
+    const storeUrl = origin + '/shop/' + slug;
+    const page = await context.newPage();
+    page.setDefaultTimeout(15000);
+    const swatchColor = button => getComputedStyle(button.querySelector('.ssc-swatch-circle')).backgroundColor;
+    try {
+      for (const path of ['', '/products', '/collections/field-notes']) {
+        await page.goto(storeUrl + path);
+        const colors = page.getByRole('group', { name: 'Swatch linen colors', exact: true });
+        const sage = colors.getByRole('button', { name: 'Sage Green', exact: true });
+        await sage.waitFor();
+        assert.equal(await sage.evaluate(swatchColor), 'rgb(156, 175, 136)');
+        assert.equal(await colors.getByRole('button').count(), 2);
+        await colors.getByRole('button', { name: 'Lagoon', exact: true }).click();
+        const quickView = page.getByRole('dialog', { name: 'Quick view Swatch linen', exact: true });
+        await quickView.getByRole('button', { name: 'Lagoon', exact: true, pressed: true }).waitFor();
+        await quickView.locator('strong', { hasText: /49\.00/ }).waitFor();
+        await quickView.getByRole('button', { name: 'Sage Green', exact: true }).click();
+        await quickView.locator('strong', { hasText: /45\.00/ }).waitFor();
+        await quickView.getByRole('button', { name: 'Close quick view', exact: true }).click();
+      }
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(storeUrl + '/products/swatch-linen');
+      const picker = page.locator('.ssc-pdp-info');
+      const lagoon = picker.getByRole('button', { name: 'Lagoon', exact: true });
+      assert.equal(await lagoon.evaluate(swatchColor), 'rgb(23, 138, 141)');
+      assert.equal(await lagoon.textContent(), '');
+      assert.equal(await picker.getByRole('button', { name: 'Studio Mix', exact: true }).textContent(), 'Studio Mix');
+      assert.equal(await picker.getByRole('button', { name: 'Dark Slate Blue', exact: true }).isDisabled(), true);
+      await picker.getByRole('combobox', { name: 'Size', exact: true }).waitFor();
+      console.log('Color swatches, Quick View selection, and published product picker passed.');
+    } finally {
+      await page.close();
+    }
+  }
+
   if (process.env.PRODUCT_TEMPLATE_WORKSPACE) {
     const related = await request(base + '/products', { title: 'Linen shirt', priceCents: 4500, status: 'active', quantity: 5 });
     assert.ok(related.id);
@@ -655,7 +709,7 @@ try {
     console.log(JSON.stringify(row));
     await writeFile(join(output,'results.json'),JSON.stringify(results,null,2));
   }
-  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE,'No matching routes');
+  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE || process.env.PRODUCT_SWATCH_WORKSPACE,'No matching routes');
   assert.equal(results.filter(r=>r.issues.length).length,0);
   if (process.env.EDITOR_ELEMENTS) {
     const { checkEditorElements } = await import('./store-editor-interactions.mjs');
