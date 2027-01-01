@@ -79,6 +79,16 @@ it('tracks manual orders from creation to payment, split shipment and cancellati
     expect(deletedEvents.map(event => event.entity_id).sort()).toEqual([paidId, id, legacy].sort());
     const report = await t.app.inject({ method: 'GET', headers, url: base + '/orders/payment-review' });
     expect(report.json()).toMatchObject({ checked: 0, flagged: 0, totals: [], items: [] });
+
+    await t.client.exec('alter table public.orders drop column deleted_at');
+    const beforeMigration = await t.app.inject({ method: 'GET', headers, url: base + '/orders?paymentStatus=paid&limit=1' });
+    expect(beforeMigration.statusCode, beforeMigration.body).toBe(200);
+    expect(beforeMigration.json()).toMatchObject({ total: 2, canManage: true, deletionAvailable: false });
+    expect(beforeMigration.json().items).toHaveLength(1);
+    const unavailable = await bulk([id]);
+    expect(unavailable.statusCode, unavailable.body).toBe(503);
+    expect(unavailable.json().error).toBe('order_deletion_migration_required');
+    expect((await remove(url)).statusCode).toBe(503);
   } finally {
     await t.app.close();
     await t.db.destroy();

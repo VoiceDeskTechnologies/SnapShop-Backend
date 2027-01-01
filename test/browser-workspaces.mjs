@@ -163,7 +163,19 @@ try {
       assert.equal(retained.order.payment_status, 'paid');
       assert.ok(retained.order.deleted_at);
       assert.ok((await request(base + '/orders/' + second.id)).order.deleted_at);
-      console.log('Order selection, paid-order deletion and bulk deletion passed across mobile and desktop.');
+      await t.client.exec('alter table public.orders rename column deleted_at to deleted_at_test');
+      try {
+        await mobile.reload();
+        await mobile.getByText(/Order deletion will be available after the database update/).waitFor();
+        await paidAction.click();
+        await paidDialog.getByRole('link', { name: 'View order' }).waitFor();
+        assert.equal(await deletePaid.count(), 0);
+        await mobile.keyboard.press('Escape');
+        assert.equal(await all.count(), 0);
+      } finally {
+        await t.client.exec('alter table public.orders rename column deleted_at_test to deleted_at');
+      }
+      console.log('Order selection, paid-order deletion, and list recovery before the database migration passed.');
     } finally {
       await mobile.close();
     }

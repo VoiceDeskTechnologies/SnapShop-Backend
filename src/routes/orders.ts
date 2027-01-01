@@ -38,6 +38,11 @@ const fulfillBody = z.object({
   trackingUrl: z.string().trim().max(2000).url().regex(/^https?:\/\//i).optional().or(z.literal('')).default(''),
 }).refine((value) => new Set(value.items.map((item) => item.orderItemId)).size === value.items.length, 'duplicate_order_item');
 
+function isOrderDeletionMigrationMissing(error: unknown) {
+  return error instanceof Error && 'code' in error && error.code === '42703'
+    && /\bdeleted_at\b/.test(error.message);
+}
+
 async function deleteOrders(db: Db, tenant: Tenant, orderIds: string[]) {
   const ids = [...new Set(orderIds.map(id => id.toLowerCase()))];
   return db.transaction().execute(async (trx) => {
@@ -53,6 +58,9 @@ async function deleteOrders(db: Db, tenant: Tenant, orderIds: string[]) {
       }
     }
     return active.length;
+  }).catch((error: unknown) => {
+    if (isOrderDeletionMigrationMissing(error)) return 'migration_required' as const;
+    throw error;
   });
 }
 
@@ -83,6 +91,7 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
   app.delete('/stores/:storeId/orders/:orderId', { preHandler: requireStore(db, 'orders:write') }, async (req, reply) => {
     const { orderId } = z.object({ orderId: z.string().uuid() }).parse(req.params);
     const deleted = await deleteOrders(db, req.tenant!, [orderId]);
+    if (deleted === 'migration_required') return reply.code(503).send({ error: 'order_deletion_migration_required' });
     if (deleted === null) return reply.code(404).send({ error: 'order_not_found' });
     return reply.code(204).send();
   });
@@ -90,6 +99,7 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
   app.post('/stores/:storeId/orders/bulk-delete', { preHandler: requireStore(db, 'orders:write') }, async (req, reply) => {
     const { orderIds } = z.object({ orderIds: z.array(z.string().uuid()).min(1).max(100) }).parse(req.body);
     const deleted = await deleteOrders(db, req.tenant!, orderIds);
+    if (deleted === 'migration_required') return reply.code(503).send({ error: 'order_deletion_migration_required' });
     if (deleted === null) return reply.code(404).send({ error: 'order_not_found' });
     return { deleted };
   });
@@ -258,11 +268,11 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
     let query = db
       .selectFrom('orders')
       .select(['id', 'order_number', 'email', 'customer_note', paymentMethod, 'currency', 'total_cents', 'payment_status', 'fulfilment_status', 'status', 'placed_at'])
-      .where('store_id', '=', storeId).where('deleted_at', 'is', null)
+      .where('store_id', '=', storeId)
       .orderBy('placed_at', 'desc')
       .limit(q.limit)
       .offset(q.offset);
-    let countQuery = db.selectFrom('orders').select((eb) => eb.fn.countAll<number>().as('count')).where('store_id', '=', storeId).where('deleted_at', 'is', null);
+    let countQuery = db.selectFrom('orders').select((eb) => eb.fn.countAll<number>().as('count')).where('store_id', '=', storeId);
     if (q.status) query = query.where('status', '=', q.status);
     if (q.paymentStatus) query = query.where('payment_status', '=', q.paymentStatus);
     if (q.fulfilmentStatus) query = query.where('fulfilment_status', '=', q.fulfilmentStatus);
@@ -283,7 +293,22 @@ export const orderRoutes: FastifyPluginAsync<{ db: Db; appCredentialsEncryptionK
         eb.exists(eb.selectFrom('order_items').select('order_items.id').whereRef('order_items.order_id', '=', 'orders.id').where('order_items.title', 'ilike', like)),
       ]));
     }
-    const [rows, count] = await Promise.all([query.execute(), countQuery.executeTakeFirstOrThrow()]);
-    return { items: rows.map((o) => ({ ...o, total_cents: Number(o.total_cents) })), total: Number(count.count), limit: q.limit, offset: q.offset, canManage: req.tenant!.permissions.has('orders:write') };
+    const canManage = req.tenant!.permissions.has('orders:write');
+    const listOrders = async (deletionAvailable: boolean) => {
+      const rowsQuery = deletionAvailable ? query.where('deleted_at', 'is', null) : query;
+      const totalQuery = deletionAvailable ? countQuery.where('deleted_at', 'is', null) : countQuery;
+      const [rows, count] = await Promise.all([rowsQuery.execute(), totalQuery.executeTakeFirstOrThrow()]);
+      return {
+        items: rows.map(order => ({ ...order, total_cents: Number(order.total_cents) })),
+        total: Number(count.count), limit: q.limit, offset: q.offset, canManage, deletionAvailable,
+      };
+    };
+    try {
+      return await listOrders(true);
+    } catch (error) {
+      if (!isOrderDeletionMigrationMissing(error)) throw error;
+      req.log.warn('Orders loaded without the order deletion migration');
+      return listOrders(false);
+    }
   });
 };
