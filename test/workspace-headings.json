@@ -52,6 +52,7 @@
   "/settings/notifications": "Notifications",
   "/settings": "General",
   "/settings/payments": "Payments",
+  "/settings/payments/kwikpay": "KwikPay",
   "/settings/payments/paypal/callback": "Payments",
   "/settings/plan": "Plan",
   "/settings/policies": "Policies",

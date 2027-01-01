@@ -117,6 +117,42 @@ try {
     }
   }
   assert.deepEqual(routes.map(r=>r.key).sort(),Object.keys(headings).sort());
+  if (process.env.PAYMENT_PROVIDERS_WORKSPACE) {
+    const page = await context.newPage();
+    page.setDefaultTimeout(15000);
+    try {
+      await page.goto(origin + '/settings/payments');
+      const search = page.getByRole('searchbox', { name: 'Search providers' });
+      await search.fill('PayPal');
+      await page.getByRole('heading', { name: 'PayPal', exact: true }).waitFor();
+      assert.equal(await page.getByRole('heading', { name: 'Stripe', exact: true }).count(), 0);
+      await search.fill('no match');
+      await page.getByText('No providers match your search.').waitFor();
+      await page.getByRole('button', { name: 'Clear provider search' }).click();
+      const kwikpay = page.getByRole('link', { name: 'Manage', exact: true });
+      await kwikpay.waitFor();
+      assert.ok((await search.boundingBox()).width <= 225);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+      await kwikpay.click();
+      await page.waitForURL(origin + '/settings/payments/kwikpay');
+      await page.getByRole('heading', { name: 'Proposed launch fees' }).waitFor();
+      await page.getByText('0.35%', { exact: true }).waitFor();
+      await page.getByRole('link', { name: 'View payouts' }).waitFor();
+      await page.getByRole('button', { name: 'Disable workspace', exact: true }).click();
+      await page.getByText('KwikPay workspace disabled.', { exact: true }).waitFor();
+      await page.getByRole('button', { name: 'Enable workspace', exact: true }).click();
+      await page.getByText('KwikPay workspace enabled.', { exact: true }).waitFor();
+      await page.getByRole('link', { name: 'Payments', exact: true }).last().click();
+      await search.waitFor();
+      await page.setViewportSize({ width: 1440, height: 900 });
+      const stripe = page.getByRole('heading', { name: 'Stripe', exact: true });
+      const connect = page.getByRole('button', { name: 'Connect Stripe', exact: true });
+      assert.ok((await connect.boundingBox()).x > (await stripe.boundingBox()).x);
+      console.log('Payment provider search, right-aligned actions, and KwikPay workspace settings passed.');
+    } finally {
+      await page.close();
+    }
+  }
   if (process.env.ORDER_ACTIONS_WORKSPACE) {
     const { items: [variant] } = await request(base + '/order-products');
     const { order } = await request(base + '/orders', { items: [{ variantId: variant.variant_id, quantity: 1 }] });
@@ -886,7 +922,7 @@ try {
     console.log(JSON.stringify(row));
     await writeFile(join(output,'results.json'),JSON.stringify(results,null,2));
   }
-  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE || process.env.PRODUCT_SWATCH_WORKSPACE || process.env.EDITOR_MOBILE_LAYOUT || process.env.APP_INSTALL_WORKSPACE || process.env.ORDER_ACTIONS_WORKSPACE,'No matching routes');
+  assert.ok(results.length || process.env.LINK_AUDIT || process.env.SETTINGS_WORKSPACE || process.env.WORKSPACE_SCROLL || process.env.PRODUCT_TEMPLATE_WORKSPACE || process.env.PRODUCT_SWATCH_WORKSPACE || process.env.EDITOR_MOBILE_LAYOUT || process.env.APP_INSTALL_WORKSPACE || process.env.ORDER_ACTIONS_WORKSPACE || process.env.PAYMENT_PROVIDERS_WORKSPACE,'No matching routes');
   assert.equal(results.filter(r=>r.issues.length).length,0);
   if (process.env.EDITOR_ELEMENTS) {
     const { checkEditorElements } = await import('./store-editor-interactions.mjs');
